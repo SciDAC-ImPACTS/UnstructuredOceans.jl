@@ -41,7 +41,7 @@ If using this code in an academic setting, please cite the following paper:
 @inproceedings{10.1109/SCW72768.2026.00235,
  author = { Seth, Arjit and Kump, Joseph and Nolan, Andrew and Schanen, Michel and Brus, Steven and Narayanan, Sri Hari Krishna and Van Roekel, Luke and Nadiga, Balasubramanya and Heimbach, Patrick and Churavy, Valentin and Moses, William },
  booktitle = { SC26-W: Workshops of the International Conference for High Performance Computing, Networking, Storage and Analysis },
-title = {{ Portable, High-Performance and Differentiable Ocean Simulations with Unstructured Grids in Julia }},
+ title = {{ Portable, High-Performance and Differentiable Ocean Simulations with Unstructured Grids in Julia }},
  year = {2026},
  volume = {},
  ISSN = {},
