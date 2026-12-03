@@ -35,3 +35,21 @@ This material is based upon work supported by the the U.S. Department of Energy,
 Additional support was provided through NSF Cyberinfrastructure for Sustained Scientific Innovation (CSSI) award numbers: 2104068, 2103942 (DJ4Earth).
 We gratefully acknowledge the computing resources provided and operated by the Joint Laboratory for System Evaluation (JLSE) at Argonne National Laboratory. This research used resources of the Argonne Leadership Computing Facility, which is a U.S. Department of Energy Office of Science User Facility operated under contract DE-AC02-06CH11357.
 This package was developed in part with the help of Claude Code from Anthropic.
+
+If using this code in an academic setting, please cite the following paper:
+```
+@inproceedings{10.1109/SCW72768.2026.00235,
+ author = { Seth, Arjit and Kump, Joseph and Nolan, Andrew and Schanen, Michel and Brus, Steven and Narayanan, Sri Hari Krishna and Van Roekel, Luke and Nadiga, Balasubramanya and Heimbach, Patrick and Churavy, Valentin and Moses, William },
+ booktitle = { SC26-W: Workshops of the International Conference for High Performance Computing, Networking, Storage and Analysis },
+title = {{ Portable, High-Performance and Differentiable Ocean Simulations with Unstructured Grids in Julia }},
+ year = {2026},
+ volume = {},
+ ISSN = {},
+ pages = {1983-1992},
+ doi = {10.1109/SCW72768.2026.00235},
+ url = {https://doi.ieeecomputersociety.org/10.1109/SCW72768.2026.00235},
+ publisher = {IEEE Computer Society},
+ address = {Los Alamitos, CA, USA},
+ month =Nov
+}
+```
