@@ -7,20 +7,60 @@
 #SBATCH -A m4259
 #SBATCH -t 04:00:00
 
-# replace this path with the path to the git repo
-gitdir="/disk/aseth/UnstructuredOceans.jl"
-driver="src/driver/mpas_ocean.jl"
-execut="${gitdir}/${driver}"
-
 # Spatial convergence study for the Munk barotropic gyre.  Each resolution is spun
 # up to the same 20-day quasi-steady state and compared against the analytical Munk
 # streamfunction by convergence.jl.  Only resolutions that resolve
-# the ~58 km Munk boundary layer (>= ~3 cells) are in the asymptotic regime, so the
-# sweep stays at 20 km and finer (see the warning printed by setup.py).
-for dir in 40km 20km 10km 5km 2.5km; do
-    python setup.py --res $(echo $dir | sed 's/[^0-9]//g') --dir $dir
+# the ~58 km Munk boundary layer (>= ~3 cells) are in the asymptotic regime
+# (see the warning printed by setup.py).
+#
+# Usage:  bash convergence.sh [cuda]     (from any directory)
+#         sbatch convergence.sh [cuda]   (submit from this directory)
+#
+# Meshes are generated with Polaris only when <res>/initial_state.nc is missing.
+# If `python` cannot import polaris, set POLARIS_LOAD_SCRIPT to your
+# load_polaris_*.sh. Set JULIA_NUM_THREADS for threaded CPU runs and
+# RESOLUTIONS (e.g. "40km 20km") to restrict the sweep.
 
-    cd $dir
+# Under sbatch the script runs from a spooled copy, so locate the case
+# directory through the submit directory.
+if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+    casedir="${SLURM_SUBMIT_DIR}"
+else
+    casedir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+if [[ ! -f "${casedir}/setup.py" ]]; then
+    echo "ERROR: ${casedir} is not the case directory; submit sbatch from the script's directory." >&2
+    exit 1
+fi
+gitdir="$(cd "${casedir}/../.." && pwd)"
+execut="${gitdir}/src/driver/mpas_ocean.jl"
+backend="${1:-}"
+
+command -v julia >/dev/null 2>&1 || module load julia/1.12.1 || exit 1
+
+# Generate <dir>/initial_state.nc with Polaris if it is missing.
+make_mesh() {
+    local dir=$1
+    [[ -f "${dir}/initial_state.nc" ]] && return 0
+    echo "Generating mesh for ${dir}"
+    (
+        if ! python -c 'import polaris, mpas_tools' >/dev/null 2>&1; then
+            if [[ -z "${POLARIS_LOAD_SCRIPT:-}" ]]; then
+                echo "ERROR: polaris is not importable; set POLARIS_LOAD_SCRIPT." >&2
+                exit 1
+            fi
+            source "${POLARIS_LOAD_SCRIPT}" >/dev/null || exit 1
+        fi
+        python setup.py --res "${dir%km}" --dir "${dir}"
+    )
+}
+
+cd "${casedir}" || exit 1
+
+for dir in ${RESOLUTIONS:-40km 20km 10km 5km 2.5km}; do
+    make_mesh "${dir}" || exit 1
+
+    cd "${dir}" || exit 1
     cp ../UnstructuredOceans.yaml ./config.yml
 
     # Scale dt linearly with cell width to hold the surface-gravity-wave CFL
@@ -32,18 +72,16 @@ for dir in 40km 20km 10km 5km 2.5km; do
         10km) dt="0000_00:00:40" ;;  # 40 s  (CFL 0.89)
         5km)  dt="0000_00:00:20" ;;  # 20 s  (CFL 0.89)
         2.5km) dt="0000_00:00:10" ;;  # 10 s  (CFL 0.89)
+        *) echo "ERROR: no dt defined for ${dir}" >&2; exit 1 ;;
     esac
     sed -i.bak "s/config_dt:.*/config_dt: ${dt}/" config.yml && rm -f config.yml.bak
 
     start=$(date +%s.%N)
 
-    #srun -n 1 julia --project=$gitdir -- $execut config.yml
-    julia -O0 --color=yes --project=$gitdir -- $execut config.yml
+    julia --color=yes --project="${gitdir}" -- "${execut}" config.yml ${backend} || exit 1
 
     end=$(date +%s.%N)
-
     runtime=$(echo "$end - $start" | bc)
-
     echo "${dir} ran in ${runtime} secs"
 
     cd ..
