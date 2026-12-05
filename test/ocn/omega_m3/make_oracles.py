@@ -19,6 +19,8 @@ import gsw
 import numpy as np
 import xarray as xr
 
+from polaris.ocean.vertical.ztilde import pressure_from_z_tilde
+from polaris.tasks.ocean.horiz_press_grad import eos_expansion
 from polaris.tasks.ocean.horiz_press_grad import finite_volume as fv
 
 Gravity = 9.80665
@@ -53,13 +55,20 @@ def piecewise(z, znodes, vals):
 
 
 def make_case(name, dx, nlev, ztilde_bot, ps, bottom_depth, tgrad, sgrad,
-              nactive=None):
+              nactive=None, zt_ints=None, attrs=None, ssh=None):
     """Two columns at x = -dx/2, +dx/2. ztilde_bot, ps, bottom_depth are
-    (2,) arrays; T/S piecewise linear in z~ with horizontal gradients."""
+    (2,) arrays; T/S piecewise linear in z~ with horizontal gradients.
+    zt_ints: optional explicit z~ interfaces per column (overrides
+    ztilde_bot/nactive; zt_ints[c][0] must equal -ps[c]/(RhoSw*Gravity)).
+    ssh: optional target geometric sea-surface heights; if given,
+    bottom_depth is replaced by the depth that yields them."""
+    bottom_depth = np.array(bottom_depth, dtype=float)
     znodes = np.array([0.0, -48.0, -144.0, -288.0, -576.0])
     tmid = np.array([22.0, 20.0, 14.0, 8.0, 5.0])
     smid = np.array([35.6, 35.4, 35.0, 34.8, 34.75])
     xs = np.array([-0.5 * dx, 0.5 * dx]) / 1e3  # km
+    if zt_ints is not None:
+        nactive = [len(z) - 1 for z in zt_ints]
     nactive = nactive or [nlev, nlev]
 
     h = np.full((2, nlev), np.nan)
@@ -72,7 +81,11 @@ def make_case(name, dx, nlev, ztilde_bot, ps, bottom_depth, tgrad, sgrad,
     for c in range(2):
         na = nactive[c]
         ztop = -ps[c] / (RhoSw * Gravity)
-        zt_int = np.linspace(ztop, ztilde_bot[c], na + 1)
+        if zt_ints is None:
+            zt_int = np.linspace(ztop, ztilde_bot[c], na + 1)
+        else:
+            zt_int = np.asarray(zt_ints[c], dtype=float)
+            assert zt_int[0] == ztop and np.all(np.diff(zt_int) < 0)
         h[c, :na] = zt_int[:-1] - zt_int[1:]
         zt_mid = 0.5 * (zt_int[:-1] + zt_int[1:])
         # layer values: point values at mid z~ (a valid, smooth state)
@@ -88,6 +101,8 @@ def make_case(name, dx, nlev, ztilde_bot, ps, bottom_depth, tgrad, sgrad,
                                       pmid[c, :na] * 1e-4)
         # Omega VertCoord::computeGeomZHeight (bottom-up)
         dz = RhoSw * specvol[c, :na] * h[c, :na]
+        if ssh is not None:
+            bottom_depth[c] = np.sum(dz) - ssh[c]
         zint[c, na] = -bottom_depth[c]
         zint[c, :na] = -bottom_depth[c] + np.cumsum(dz[::-1])[::-1]
 
@@ -106,6 +121,10 @@ def make_case(name, dx, nlev, ztilde_bot, ps, bottom_depth, tgrad, sgrad,
     )
     centered = fv.hpga_from_shift(fv.centered_shift(ds), dx)
     finite = fv.finite_volume_hpga(ds, dx, order=2)
+    # the exact inputs Polaris' finite-volume code works from
+    pint_polaris = pressure_from_z_tilde(ds.ZTildeInterface).isel(Time=0).values
+    coeffs = eos_expansion.specvol_coefficients(
+        ds.temperature, ds.salinity, ds.pressure).isel(Time=0)
 
     out = xr.Dataset(
         {
@@ -123,8 +142,14 @@ def make_case(name, dx, nlev, ztilde_bot, ps, bottom_depth, tgrad, sgrad,
                              np.asarray(centered.values).reshape(-1)),
             'HPGAFiniteVolume': (('nVertLevels',),
                                  np.asarray(finite.values).reshape(-1)),
+            'PressureInterfacePolaris': (('nCells', 'nVertLevelsP1'),
+                                         pint_polaris),
+            'SpecVolDCt': (('nCells', 'nVertLevels'),
+                           coeffs.alpha_theta.values),
+            'SpecVolDSa': (('nCells', 'nVertLevels'), coeffs.alpha_s.values),
+            'SpecVolDP': (('nCells', 'nVertLevels'), coeffs.alpha_p.values),
         },
-        attrs={'dx': dx, 'name': name},
+        attrs={'dx': dx, 'name': name, **(attrs or {})},
     )
     out.to_netcdf(f'{outdir}/pgrad_{name}.nc')
     print(name, 'centered', out.HPGACentered.values[:4],
@@ -152,3 +177,66 @@ make_case('ztilde_gradient', dx, nlev, [-576.0 - 5.0, -576.0 + 5.0],
 make_case('bathymetry_step', dx, nlev, [-576.0, -528.0], [0.0, 0.0],
           [500.0, 460.0], [3.0, 1.0, 0.3, 0.2, 0.1], zero5,
           nactive=[24, 22])
+
+
+# ------------------------------------------------- steep-slope cases (e17561c)
+# Floors several layers apart in pressure at the edge's deepest interface
+# KBot+1 (0-based KBot = min(MaxLayerCell) - 1): the shallower column's floor
+# lies in the deeper column's layer KDeep < KBot, so Omega's anchor
+# (bbdf6170cc) compares the shallower floor with the deeper column's own
+# interface KDeep+1, then carries the anchor down to KBot+1 with the
+# matched-pressure integrand. Offsets of 2.5 and 3.5 layers give KDeep =
+# KBot-2 and KBot-3. Both T and S vary horizontally so every integral is
+# non-trivial.
+tg = [3.0, 1.0, 0.3, 0.2, 0.1]
+sg = [0.8, 0.5, 0.3, 0.2, 0.1]
+
+
+def zstar_case(name, offset_layers, deep_cell):
+    """z-star-like: 24 layers in each column, stretched uniformly from the
+    surface to the column's own floor; deep floor at z~ = -576 (24 m layers),
+    shallow floor offset_layers deep-column layers above it."""
+    bots = [-576.0, -576.0]
+    bots[1 - deep_cell] = -576.0 + 24.0 * offset_layers
+    depth = [500.0, 500.0]
+    depth[1 - deep_cell] = 500.0 + bots[1 - deep_cell] + 576.0
+    kdeep = int(np.floor(-bots[1 - deep_cell] / 24.0))
+    make_case(name, dx, nlev, bots, [0.0, 0.0], depth, tg, sg, ssh=[0.0, 0.0],
+              attrs={'kdeep_expected': kdeep, 'kbot': nlev - 1,
+                     'layout': 'zstar', 'deep_cell': deep_cell})
+
+
+def zlevel_case(name, ssh_layers, deep_cell):
+    """z-level-like: 24 m levels; one column has a thick top layer
+    (24 + ssh_layers*24 m, as when a surface-height offset is absorbed in the
+    top layer), 24 m levels beneath it, 20 layers and a 14 m partial bottom
+    cell; the other has 24 full 24 m layers to 576 m. At interface 20
+    (= KBot+1) the 24-layer column is the shallower one in pressure, and its
+    interface lies in the other column's layer KBot - floor(ssh_layers).
+    Both columns get the same geometric SSH (see below), so the offset is
+    carried by the bathymetry rather than by a barotropic gradient."""
+    ssh = 24.0 * ssh_layers
+    zt_deep = np.concatenate([[0.0], -(ssh + 24.0 * np.arange(1, 20)),
+                              [-(ssh + 24.0 * 19 + 14.0)]])
+    zt_flat = -24.0 * np.arange(25)
+    zt = [None, None]
+    zt[deep_cell] = zt_deep
+    zt[1 - deep_cell] = zt_flat
+    depth = [576.0, 576.0]
+    depth[deep_cell] = 24.0 * 19 + 14.0
+    kdeep = int(np.floor((480.0 - ssh) / 24.0))
+    make_case(name, dx, nlev, None, [0.0, 0.0], depth, tg, sg, zt_ints=zt,
+              ssh=[0.0, 0.0], attrs={'kdeep_expected': kdeep, 'kbot': 19,
+                     'layout': 'zlevel', 'deep_cell': deep_cell})
+
+
+zstar_case('steep_zstar_2', 2.5, deep_cell=0)
+zstar_case('steep_zstar_3', 3.5, deep_cell=1)
+zlevel_case('steep_zlevel_2', 2.5, deep_cell=0)
+zlevel_case('steep_zlevel_3', 3.5, deep_cell=1)
+# Every steep case has the same geometric sea-surface height (0) in both
+# columns (bottom depth derived from the column's own sum of rho0*alpha*h), so
+# its HPGA is the baroclinic part the anchor and recurrence are responsible
+# for, rather than a barotropic SSH contrast.
+# terrain-following over a very steep slope: floors 11 layers apart
+zstar_case('steep_zstar_11', 11.5, deep_cell=1)

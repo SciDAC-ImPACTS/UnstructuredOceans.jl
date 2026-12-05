@@ -1,5 +1,6 @@
 # Milestone 3: OmegaPGrad vs the Polaris horiz_press_grad Python
-# implementations (pgrad_<case>.nc from make_oracles.py), plus a resting-state
+# implementations and Omega's own C++ (pgrad_<case>.nc from make_oracles.py,
+# HPGA*Cpp added by cpp_oracle.py from omega_pgrad_oracle/), plus a resting-state
 # exactness check of the FiniteVolume scheme.
 #
 # Each oracle file holds a two-column state (T, S, pseudo-thickness, surface
@@ -13,6 +14,14 @@ const PG = UnstructuredOceans.OmegaPGrad
 const VC = UnstructuredOceans.OmegaVertCoord
 const E  = UnstructuredOceans.OmegaEos
 const OC = UnstructuredOceans.OmegaConstants
+
+const PGRAD_CASES = ("temperature_gradient", "salinity_gradient", "surface_pressure_gradient",
+                     "ztilde_gradient", "bathymetry_step",
+                     # floors 2, 3 and 11 layers apart: sea-floor anchor at
+                     # KDeep < KBot plus the matched-pressure carry-down
+                     # (Omega e17561c, bbdf6170cc)
+                     "steep_zstar_2", "steep_zstar_3", "steep_zlevel_2",
+                     "steep_zlevel_3", "steep_zstar_11")
 
 nan0(a) = map(x -> isnan(x) ? 0.0 : x, a)
 
@@ -41,9 +50,7 @@ function julia_hpga(h, T, S, ps, bd, mx, dx; zI_in=nothing, sv_in=nothing, nq=2)
 end
 
 @testset "OmegaPGrad" begin
-    @testset "vs Polaris Python: $case" for case in ("temperature_gradient", "salinity_gradient",
-                                                     "surface_pressure_gradient",
-                                                     "ztilde_gradient", "bathymetry_step")
+    @testset "vs Polaris Python: $case" for case in PGRAD_CASES
         ds = NCDataset(joinpath(@__DIR__, "pgrad_$case.nc"))
         g(v) = nomissing(ds[v][:, :], NaN)   # python (nCells, nV) reads as (nV, nCells)
         h = nan0(g("PseudoThickness")); T = nan0(g("Temperature")); S = nan0(g("Salinity"))
@@ -71,6 +78,45 @@ end
         @test ec < 1e-10            # Polaris omega_vs_polaris_rms_threshold = 1e-10
         @test ef < 1e-10
         @test ec2 < 1e-13
+    end
+
+    # The PGrad arithmetic alone, on bit-identical inputs: the arrays Polaris'
+    # finite_volume.py works from (gsw specvol and derivatives, interface
+    # pressure from z~) against Omega e17561c's PGrad.cpp compiled standalone.
+    @testset "vs Omega C++ (same inputs): $case" for case in PGRAD_CASES
+        ds = NCDataset(joinpath(@__DIR__, "pgrad_$case.nc"))
+        g(v) = Float64.(nomissing(ds[v][:, :], NaN))
+        v1(v) = Float64.(nomissing(ds[v][:], NaN))
+        pM = g("PressureMid"); pI = g("PressureInterfacePolaris"); zI = g("GeomZInterface")
+        T = g("Temperature"); S = g("Salinity"); sv = g("SpecVol")
+        dT = g("SpecVolDCt"); dS = g("SpecVolDSa"); dP = g("SpecVolDP")
+        mx = Int32.(ds["MaxLayerCell"][:]); dx = Float64(ds.attrib["dx"])
+        cC = v1("HPGACenteredCpp"); cDZ = v1("DeltaZFixedPCpp")
+        cF = Dict(q => v1(q == 2 ? "HPGAFiniteVolumeCpp" : "HPGAFiniteVolumeCpp_q$q") for q in 1:4)
+        kdeep = ds.attrib["kdeep_cpp"]; kbot = ds.attrib["kbot_cpp"]
+        steep = haskey(ds.attrib, "kdeep_expected")
+        steep && @test kdeep == ds.attrib["kdeep_expected"] && kbot - kdeep >= 2
+        close(ds)
+        N = size(pM, 1); K = 1:Int(minimum(mx)); mn = Int32[1, 1]
+        coe = reshape(Int32[1, 2], 2, 1)
+        _, minBot, maxTop, _ = VC.edge_layer_ranges(coe, mn, mx, N)
+        z0 = zeros(2)
+        tc = zeros(N, 1)
+        PG.pgrad_centered!(tc, pM, pI, zI, sv, z0, z0, coe, [dx], minBot, maxTop)
+        @test maximum(abs.(tc[K, 1] .- cC[K])) <= 1e-13 * maximum(abs.(cC[K]))
+        for q in 1:4
+            tf = zeros(N, 1)
+            work = PG.PGradFVWorkspace(E.KA.CPU(), N, 2, 1)
+            # inactive layers stay NaN: an out-of-range read would surface here
+            PG.pgrad_finite_volume!(tf, work, pM, pI, zI, T, S, sv, dT, dS, dP, z0, z0, coe,
+                                    [dx], mn, mx, minBot, maxTop; quadrature_points=q)
+            ef = maximum(abs.(tf[K, 1] .- cF[q][K]))
+            @test ef <= 1e-13 * maximum(abs.(cF[q][K]))
+            if q == 2
+                @test maximum(abs.(work.DeltaZFixedP[1:K[end]+1, 1] .- cDZ[1:K[end]+1])) < 1e-12
+                @info "PGrad vs Omega C++ ($case)" kbot kdeep max_hpga = maximum(abs.(cF[2][K])) fv_maxabs = ef centered_maxabs = maximum(abs.(tc[K, 1] .- cC[K]))
+            end
+        end
     end
 
     @testset "FiniteVolume exact at rest under coordinate tilt" begin
