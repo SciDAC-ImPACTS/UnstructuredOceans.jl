@@ -210,6 +210,28 @@ function layered_step!(L::OmegaLayered, dt, Prog::PrognosticVars, Diag, Tend, Me
     return nothing
 end
 
+"""
+    omega_interval_times(c, dt) -> Float64
+
+Omega's `TimeInterval(dt) * c` in seconds: the real factor is converted to a
+fraction (TimeFrac::setSeconds, continued fractions), multiplied exactly with
+the time step's fraction, and read back as `Whole + Numer/Denom`
+(TimeFrac::getSeconds). E.g. 50 s / 6 is 8 + 1/3, not fl(fl(1/6) * 50).
+"""
+function omega_interval_times(c::Real, dt::Real)
+    rc = rationalize(Int64, Float64(c); tol=1e-15)
+    rdt = rationalize(Int64, Float64(dt); tol=1e-12)
+    q = rc * rdt
+    w = fld(numerator(q), denominator(q))
+    r = q - w
+    return Float64(w) + Float64(numerator(r)) / Float64(denominator(r))
+end
+
+"Device vector of the RK4 coefficients times dt: [RKB[1:4] dt; RKA[2:4] dt]."
+layered_rk4_coefs(dt, backend) =
+    Adapt.adapt(backend, [omega_interval_times.(OLU_RKB, dt)...,
+                          omega_interval_times.(OLU_RKA[2:4], dt)...])
+
 const OLU_RKA = (0.0, 0.5, 0.5, 1.0)
 const OLU_RKB = (1.0 / 6, 1.0 / 3, 1.0 / 3, 1.0 / 6)
 const OLU_RKPROJ = (0.5, 0.5, 1.0, 1.0)
@@ -253,44 +275,69 @@ function layered_step!(L::OmegaLayered, dt, Prog::PrognosticVars, Diag, Tend, Me
     uCur = Prog.normalVelocity[end-1]; uNext = Prog.normalVelocity[end]
     hCur = Prog.layerThickness[end-1]; hNext = Prog.layerThickness[end]
     trCur = Prog.tracers[end-1]; trNext = Prog.tracers[end]
-    trP = nT == size(P.tr, 1) ? P.tr : view(P.tr, 1:nT, :, :)
     cur = _lview(hCur, uCur, trCur)
-    provis = _lview(P.h, P.u, trP)
+    provis = _lview(P.h, P.u, P.tr)   # P.tr has the model's number of tracers
     tU = Tend.tendNormalVelocity; tH = Tend.tendLayerThickness; tT = Tend.tendTracers
+    # RKB dt and RKA dt as Omega's TimeInterval arithmetic gives them (each a
+    # 1-element "dt" for the update kernels, with factor 1)
+    K = P.coef
+    one = Val(1.0)
 
-    for stage in 1:4
-        A = Val(OLU_RKA[stage]); B = Val(OLU_RKB[stage])
-        if stage == 1
-            nT > 0 && olu_weight_tracers!(backend, nthreads)(trNext, trCur, hCur, a.minLC,
-                                                             a.maxLC, VNT, VN, ndrange=nC)
-            _layered_all_tendencies!(L, Tend, cur, Diag, Mesh, dt; viscDel2, nthreads)
-            ol_update_thickness!(backend, nthreads)(hNext, hCur, tH, dt, a.minLC, a.maxLC, B,
-                                                    VN, ndrange=nC)
-            olu_update_velocity!(backend, nthreads)(uNext, uCur, tU, dt, a.minLEB, a.maxLET, B,
-                                                    VN, ndrange=nE)
-        else
-            ol_update_thickness!(backend, nthreads)(P.h, hCur, tH, dt, a.minLC, a.maxLC, A, VN,
-                                                    ndrange=nC)
-            olu_update_velocity!(backend, nthreads)(P.u, uCur, tU, dt, a.minLEB, a.maxLET, A,
-                                                    VN, ndrange=nE)
-            nT > 0 && olu_update_tracers!(backend, nthreads)(trP, trCur, hCur, P.h, tT, dt,
-                                                             a.minLC, a.maxLC, A, VNT, VN,
-                                                             ndrange=nC)
-            layered_compute_all!(L, provis, Diag, Mesh, dt; proj=Val(OLU_RKPROJ[stage]), nthreads)
-            _layered_all_tendencies!(L, Tend, provis, Diag, Mesh, dt; viscDel2, nthreads)
-            olu_accumulate!(backend, nthreads)(hNext, tH, dt, a.minLC, a.maxLC, B, VN,
-                                               ndrange=nC)
-            olu_accumulate!(backend, nthreads)(uNext, tU, dt, a.minLEB, a.maxLET, B, VN,
-                                               ndrange=nE)
-        end
-        nT > 0 && olu_accumulate_tracers!(backend, nthreads)(trNext, tT, dt, a.minLC, a.maxLC, B,
-                                                             VNT, VN, ndrange=nC)
-    end
+    # stage 1 on the current state (auxiliary state of prepareNextStep)
+    nT > 0 && olu_weight_tracers!(backend, nthreads)(trNext, trCur, hCur, a.minLC, a.maxLC, VNT,
+                                                     VN, ndrange=nC)
+    _layered_all_tendencies!(L, Tend, cur, Diag, Mesh, dt; viscDel2, nthreads)
+    B1 = view(K, 1:1)
+    ol_update_thickness!(backend, nthreads)(hNext, hCur, tH, B1, a.minLC, a.maxLC, one, VN,
+                                            ndrange=nC)
+    olu_update_velocity!(backend, nthreads)(uNext, uCur, tU, B1, a.minLEB, a.maxLET, one, VN,
+                                            ndrange=nE)
+    nT > 0 && olu_accumulate_tracers!(backend, nthreads)(trNext, tT, B1, a.minLC, a.maxLC, one,
+                                                         VNT, VN, ndrange=nC)
+    # stages 2-4 on the provisional states (compile-time projection factors)
+    _rk4_stage!(L, Prog, Diag, Tend, Mesh, dt, provis, view(K, 5:5), view(K, 2:2),
+                Val(OLU_RKPROJ[2]); viscDel2, nthreads)
+    _rk4_stage!(L, Prog, Diag, Tend, Mesh, dt, provis, view(K, 6:6), view(K, 3:3),
+                Val(OLU_RKPROJ[3]); viscDel2, nthreads)
+    _rk4_stage!(L, Prog, Diag, Tend, Mesh, dt, provis, view(K, 7:7), view(K, 4:4),
+                Val(OLU_RKPROJ[4]); viscDel2, nthreads)
     nT > 0 && olu_finalize_tracers!(backend, nthreads)(trNext, hNext, a.minLC, a.maxLC, VNT, VN,
                                                        ndrange=nC)
 
     layered_vertical_mixing!(L, Prog, Mesh, dt; nthreads)
     advance_sim_time!(simTime, dt, backend)
     layered_prepare_step_unsplit!(L, Prog, Diag, Mesh, dt; nthreads)
+    return nothing
+end
+
+# one RK4 stage after the first: provisional state Cur + A dt k, its auxiliary
+# state (ProjDt = PR dt) and tendencies, accumulated into Next with weight B
+# (`Adt`, `Bdt`: 1-element arrays holding A dt and B dt)
+function _rk4_stage!(L, Prog, Diag, Tend, Mesh, dt, provis, Adt, Bdt, PR::Val;
+                     viscDel2=nothing, nthreads=DEFAULT_NTHREADS)
+    a = L.a
+    backend = KA.get_backend(Prog.ssh[end])
+    nC = Mesh.HorzMesh.PrimaryCells.nCells; nE = Mesh.HorzMesh.Edges.nEdges
+    VN, _, _ = _val_sizes(Mesh)
+    nT = size(Prog.tracers[end], 1)
+    VNT = Val(nT)
+    one = Val(1.0)
+    uCur = Prog.normalVelocity[end-1]; uNext = Prog.normalVelocity[end]
+    hCur = Prog.layerThickness[end-1]; hNext = Prog.layerThickness[end]
+    trCur = Prog.tracers[end-1]; trNext = Prog.tracers[end]
+    hP = provis.layerThickness[end]; uP = provis.normalVelocity[end]; trP = provis.tracers[end]
+    tU = Tend.tendNormalVelocity; tH = Tend.tendLayerThickness; tT = Tend.tendTracers
+    ol_update_thickness!(backend, nthreads)(hP, hCur, tH, Adt, a.minLC, a.maxLC, one, VN,
+                                            ndrange=nC)
+    olu_update_velocity!(backend, nthreads)(uP, uCur, tU, Adt, a.minLEB, a.maxLET, one, VN,
+                                            ndrange=nE)
+    nT > 0 && olu_update_tracers!(backend, nthreads)(trP, trCur, hCur, hP, tT, Adt, a.minLC,
+                                                     a.maxLC, one, VNT, VN, ndrange=nC)
+    layered_compute_all!(L, provis, Diag, Mesh, dt; proj=PR, nthreads)
+    _layered_all_tendencies!(L, Tend, provis, Diag, Mesh, dt; viscDel2, nthreads)
+    olu_accumulate!(backend, nthreads)(hNext, tH, Bdt, a.minLC, a.maxLC, one, VN, ndrange=nC)
+    olu_accumulate!(backend, nthreads)(uNext, tU, Bdt, a.minLEB, a.maxLET, one, VN, ndrange=nE)
+    nT > 0 && olu_accumulate_tracers!(backend, nthreads)(trNext, tT, Bdt, a.minLC, a.maxLC, one,
+                                                         VNT, VN, ndrange=nC)
     return nothing
 end

@@ -448,16 +448,29 @@ const _LAYERED_FIELDS = Dict(
     "BottomGeomDepth" => [("BottomGeomDepth", ("NCells",), "m", "Depth of the bottom of the ocean", L -> L.a.botDepth)],
     "NormalVelocityTend" => [("NormalVelocityTend", ("NVertLayers", "NEdges"), "m s-2", "Normal velocity tendency", L -> L.a.velTendOut)],
     # Omega writes its 0-based layer indices
+    "TotalVerticalPseudoVelocity" => [("TotalVerticalPseudoVelocity", ("NVertLayersP1", "NCells"), "m s-1", "total vertical pseudo-velocity (incl. the ALE term)", L -> L.a.wMom)],
+    "TotalVerticalTransportPseudoVelocity" => [("TotalVerticalTransportPseudoVelocity", ("NVertLayersP1", "NCells"), "m s-1", "total vertical transport pseudo-velocity (incl. the ALE term)", L -> L.a.wTr)],
+    "PseudoThicknessTarget" => [("PseudoThicknessTarget", ("NVertLayers", "NCells"), "m", "ALE target pseudo-thickness", L -> L.a.target)],
     "MinLayerCell" => [("MinLayerCell", ("NCells",), "", "Index to first active cell in each column", L -> Int32.(Array(L.a.minLC)) .- Int32(1))],
     "MaxLayerCell" => [("MaxLayerCell", ("NCells",), "", "Index to last active cell in each column", L -> Int32.(Array(L.a.maxLC)) .- Int32(1))],
     "AuxiliaryState" => [("KineticEnergyCell", ("NVertLayers", "NCells"), "m2 s-2", "kinetic energy of horizontal velocity on cells", L -> L.a.keCell),
                          ("MeanPseudoThickEdge", ("NVertLayers", "NEdges"), "m", "mean pseudo-thickness on edges", L -> L.a.meanHEdge),
-                         ("FluxPseudoThickEdge", ("NVertLayers", "NEdges"), "m", "flux pseudo-thickness on edges", L -> L.a.fluxHEdge)],
+                         ("FluxPseudoThickEdge", ("NVertLayers", "NEdges"), "m", "flux pseudo-thickness on edges", L -> L.a.fluxHEdge),
+                         # Milestone 4: vorticity and velocity Laplacian (omega_layered_horz.jl)
+                         ("RelVortVertex", ("NVertLayers", "NVertices"), "s-1", "curl of horizontal velocity, defined at vertices", L -> L.a.horz.relVortV),
+                         ("NormRelVortVertex", ("NVertLayers", "NVertices"), "m-1 s-1", "curl of horizontal velocity divided by layer thickness, defined at vertices", L -> L.a.horz.normRelVortV),
+                         ("NormPlanetVortVertex", ("NVertLayers", "NVertices"), "m-1 s-1", "Earth's rotational vorticity divided by layer thickness, defined at vertices", L -> L.a.horz.normPlanetVortV),
+                         ("NormRelVortEdge", ("NVertLayers", "NEdges"), "m-1 s-1", "curl of horizontal velocity divided by layer thickness, averaged from vertices to edges", L -> L.a.horz.normRelVortE),
+                         ("NormPlanetVortEdge", ("NVertLayers", "NEdges"), "m-1 s-1", "Earth's rotational vorticity divided by layer thickness, averaged from vertices to edges", L -> L.a.horz.normPlanetVortE),
+                         ("VelocityDivCell", ("NVertLayers", "NCells"), "s-1", "divergence of horizontal velocity", L -> L.a.horz.velDivCell),
+                         ("NormalTransportVelocity", ("NVertLayers", "NEdges"), "m s-1", "normal transport velocity", L -> L.a.transVel),
+                         ("ProvPseudoThickness", ("NVertLayers", "NCells"), "m", "provisional pseudo-thickness after horizontal thickness flux", L -> L.a.provH)],
 )
 
 function io_define_layered!(ds, Setup, Mesh, contents)
     nV = Mesh.VertMesh.nVertLevels
     haskey(ds.dim, "NVertLayersP1") || defDim(ds, "NVertLayersP1", nV + 1)
+    haskey(ds.dim, "NVertices") || defDim(ds, "NVertices", Mesh.HorzMesh.DualCells.nVertices)
     fields = Any[]
     for g in contents
         for (name, dims, units, long, getter) in get(_LAYERED_FIELDS, g, ())
@@ -467,7 +480,8 @@ function io_define_layered!(ds, Setup, Mesh, contents)
             end
             T = startswith(name, "M") && endswith(name, "LayerCell") ? Int32 : Float64
             defVar(ds, name, T, (dims..., "time");
-                   attrib = ["units" => units, "long_name" => long])
+                   attrib = isempty(units) ? ["long_name" => long] :
+                                             ["units" => units, "long_name" => long])
             push!(fields, (name, getter))
         end
     end

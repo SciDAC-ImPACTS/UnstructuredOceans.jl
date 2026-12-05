@@ -72,9 +72,6 @@ _layered_stepper(L::OmegaLayered) = get(layered_options(L), :stepper, :se)
 
 # compile-time choices derived from the options (kept as Symbols/Bools in `O` so
 # that it can be a type parameter)
-_layered_hadv(o) = o.trHAdv === :fct ? TracerTendency.FCTHorzTracerAdv :
-                   o.trHAdv === :std ? TracerTendency.StdHorzTracerAdv :
-                   TracerTendency.NoHorzTracerAdv
 _layered_vadv_fct(o) = o.trVAdvFCT
 Base.show(io::IO, L::OmegaLayered{O}) where {O} = print(io, "OmegaLayered", O)
 
@@ -102,15 +99,23 @@ function omega_layered_config(Config, nVertLevels::Integer)
     O = Config.namelist.dict["omega"]
     stepper = _layered_stepper_name(O)
     stepper == "splitexplicitrk2" && return true
-    # unsplit steppers (Milestone 4): multilayer runs that use any vertical
+    # other steppers (Milestone 4: RungeKutta4, ForwardBackward; the rest raise
+    # an error in ocn_physics_layered): multilayer runs that use any vertical
     # physics; the others (e.g. merry_go_round: tracer transport only) keep the
     # Milestone 2 path
-    stepper in ("rungekutta4", "forwardbackward") || return false
     T = get(O, "Tendencies", Dict())
     return any(k -> Bool(get(T, k, true)),
                ("PressureGradTendencyEnable", "VelVertMixTendencyEnable",
                 "TracerVertMixTendencyEnable", "ThicknessVertAdvTendencyEnable",
                 "VelocityVertAdvTendencyEnable"))
+end
+
+# the time step [s] of an Omega configuration
+function _layered_dt(Config)
+    ts = get(get(Config.namelist.dict["omega"], "TimeIntegration", Dict()), "TimeStep",
+             "0000_00:00:00")
+    ts isa Dates.Period && return Dates.value(Dates.Millisecond(ts)) / 1000
+    return omega_interval_seconds(ts)
 end
 
 _layered_stepper_name(O) =
@@ -217,7 +222,8 @@ function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
         # provisional state of the unsplit Runge-Kutta stepper (omega_layered_unsplit.jl)
         velTendOut=get(opts, :keepTend, false) ? z(N, nE) : nothing,
         provis=get(opts, :stepper, :se) === :rk4 ?
-               (h=z(N, nC), u=z(N, nE), tr=z(nT, N, nC)) : nothing,
+               (h=z(N, nC), u=z(N, nE), tr=z(nTracers, N, nC),
+                coef=layered_rk4_coefs(_layered_dt(Config), backend)) : nothing,
     )
     return OmegaLayered(opts, a, eos)
 end
@@ -969,8 +975,9 @@ function layered_transport_aux!(L::OmegaLayered, u, h, Diag, Mesh, dt; add::Val=
                                           ndrange=C.nCells)
     (o.thickVAdv || o.trVAdv) && layered_vert_velocity!(a.wTr, L, a.transVel, h, dt, Mesh;
                                                         proj, nthreads)
-    ol_edge_flux!(backend, nthreads)(Diag.thicknessFlux, a.fluxHEdge, a.transVel,
-                                     ndrange=length(a.fluxHEdge))
+    Diag === nothing ||
+        ol_edge_flux!(backend, nthreads)(Diag.thicknessFlux, a.fluxHEdge, a.transVel,
+                                         ndrange=length(a.fluxHEdge))
     return nothing
 end
 
@@ -1007,8 +1014,8 @@ function layered_tracer_tendency!(L::OmegaLayered, Tend, Prog, Diag, Mesh, dt;
     S = Tend.tracerScratch
     tr = Prog.tracers[end]; h = Prog.layerThickness[end]
     ol_zero_tracer_tend!(backend, nthreads)(tend, a.minLC, a.maxLC, VNT, VN, ndrange=nC)
-    TT.horizontal_tracer_advection!(Tend, Prog, Diag, Mesh, dt, _layered_hadv(o);
-                                    nthreads=nthreads)
+    # (omega_layered_hadv.jl: TracerHorzAdvOnCell on the active layers)
+    layered_tracer_hadv!(L, Tend, tr, h, Diag, Mesh, dt; nthreads)
     if o.trVAdv
         O = o.trVAdvOrder
         c3 = Mesh.Transport.vertCoef3rd
@@ -1079,10 +1086,15 @@ end
 
 TimeStepper::prepareNextStep (`AuxState->computeAll` with ProjDt = dt): the
 auxiliary state of the current level that the first iteration of the next step
-uses, and `Prog.ssh[end] = SshCell`.
+uses (and the transport velocity, for the History stream), and
+`Prog.ssh[end] = SshCell`.
 """
 function layered_prepare_step!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFAULT_NTHREADS)
     layered_mom_aux!(L, Prog, Mesh, dt; nthreads)
+    # the transport part of computeAll (written to the History stream; the
+    # step recomputes it before use)
+    layered_transport_aux!(L, Prog.normalVelocity[end], Prog.layerThickness[end], nothing, Mesh,
+                           dt; nthreads)
     _copy!(Prog.ssh[end], L.a.sshCell, nthreads)
     return nothing
 end
@@ -1308,7 +1320,7 @@ function ocn_physics_layered(Config, Mesh)
     # equation of state
     E = get(O, "Eos", Dict())
     eosType = lowercase(string(get(E, "EosType", "teos10")))
-    eos = eosType == "linear" ? :linear : eosType == "teos10" ? :teos10 :
+    eos = eosType == "linear" ? :linear : eosType in ("teos10", "teos-10") ? :teos10 :
           eosType == "constant" ? :constant : :bad
     check(eos === :bad, "Eos.EosType = $eosType")
     EL = get(E, "Linear", Dict())
