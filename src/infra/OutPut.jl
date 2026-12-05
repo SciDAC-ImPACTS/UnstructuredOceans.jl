@@ -440,6 +440,16 @@ const _LAYERED_FIELDS = Dict(
               ("BruntVaisalaFreqSq", ("NVertLayersP1", "NCells"), "s-2", "squared Brunt-Vaisala frequency", L -> L.a.bvf),
               ("DepthMeanSpecificVolume", ("NCells",), "m3 kg-1", "depth-mean specific volume", L -> L.a.dmsv),
               ("SurfacePressure", ("NCells",), "Pa", "surface pressure", L -> L.a.sfcP)],
+    # single fields of the History Contents (Milestone 4 planar tasks)
+    "SpecVol" => [("SpecVol", ("NVertLayers", "NCells"), "m3 kg-1", "specific volume", L -> L.a.sv)],
+    "KineticEnergyCell" => [("KineticEnergyCell", ("NVertLayers", "NCells"), "m2 s-2", "kinetic energy of horizontal velocity on cells", L -> L.a.keCell)],
+    "PressureMid" => [("PressureMid", ("NVertLayers", "NCells"), "Pa", "Relative pressure (gauge pressure) at layer midpoints", L -> L.a.pMid)],
+    "PressureInterface" => [("PressureInterface", ("NVertLayersP1", "NCells"), "Pa", "Relative pressure (gauge pressure) at layer interfaces", L -> L.a.pInt)],
+    "BottomGeomDepth" => [("BottomGeomDepth", ("NCells",), "m", "Depth of the bottom of the ocean", L -> L.a.botDepth)],
+    "NormalVelocityTend" => [("NormalVelocityTend", ("NVertLayers", "NEdges"), "m s-2", "Normal velocity tendency", L -> L.a.velTendOut)],
+    # Omega writes its 0-based layer indices
+    "MinLayerCell" => [("MinLayerCell", ("NCells",), "", "Index to first active cell in each column", L -> Int32.(Array(L.a.minLC)) .- Int32(1))],
+    "MaxLayerCell" => [("MaxLayerCell", ("NCells",), "", "Index to last active cell in each column", L -> Int32.(Array(L.a.maxLC)) .- Int32(1))],
     "AuxiliaryState" => [("KineticEnergyCell", ("NVertLayers", "NCells"), "m2 s-2", "kinetic energy of horizontal velocity on cells", L -> L.a.keCell),
                          ("MeanPseudoThickEdge", ("NVertLayers", "NEdges"), "m", "mean pseudo-thickness on edges", L -> L.a.meanHEdge),
                          ("FluxPseudoThickEdge", ("NVertLayers", "NEdges"), "m", "flux pseudo-thickness on edges", L -> L.a.fluxHEdge)],
@@ -455,7 +465,8 @@ function io_define_layered!(ds, Setup, Mesh, contents)
             if name == "SshCell"
                 push!(fields, (name, getter)); continue      # already defined
             end
-            defVar(ds, name, Float64, (dims..., "time");
+            T = startswith(name, "M") && endswith(name, "LayerCell") ? Int32 : Float64
+            defVar(ds, name, T, (dims..., "time");
                    attrib = ["units" => units, "long_name" => long])
             push!(fields, (name, getter))
         end
