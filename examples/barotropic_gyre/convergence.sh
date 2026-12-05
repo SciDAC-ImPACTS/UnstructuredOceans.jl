@@ -8,7 +8,7 @@
 #SBATCH -t 04:00:00
 
 # Spatial convergence study for the Munk barotropic gyre.  Each resolution is spun
-# up to the same 20-day quasi-steady state and compared against the analytical Munk
+# up to the same 730-day (2-year) steady state and compared against the analytical Munk
 # streamfunction by convergence.jl.  Only resolutions that resolve
 # the ~58 km Munk boundary layer (>= ~3 cells) are in the asymptotic regime
 # (see the warning printed by setup.py).
@@ -65,7 +65,7 @@ for dir in ${RESOLUTIONS:-40km 20km 10km 5km 2.5km}; do
 
     # Scale dt linearly with cell width to hold the surface-gravity-wave CFL
     # constant (c = sqrt(gH) ~ 221 m/s; at 10 km / 40 s the CFL is ~0.89).  Each dt
-    # divides the 20-day (1 728 000 s) run duration exactly.
+    # divides the 730-day (63 072 000 s) run duration exactly.
     case $dir in
         40km) dt="0000_00:02:40" ;;  # 160 s (CFL 0.89)
         20km) dt="0000_00:01:20" ;;  # 80 s  (CFL 0.89)
