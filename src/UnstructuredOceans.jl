@@ -73,6 +73,7 @@ module UnstructuredOceans
     include("forward/omega_layered_vert.jl")
     include("forward/omega_layered_hadv.jl")
     include("forward/omega_layered_unsplit.jl")
+    include("forward/omega_layered_column.jl")
     include("forward/run_loop.jl")
 
     ###

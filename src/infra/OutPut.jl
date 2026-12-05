@@ -420,7 +420,7 @@ function io_initialize_omega(output_filename, Setup::ModelSetup, Mesh, Prog; lay
         # multilayer runs write what the History stream's Contents ask for, and
         # (as Omega) only at the output alarms, not the initial state
         contents = string.(config_get(config_get(Setup.config.streams, "output"), "contents", Any[]))
-        io_define_layered!(ds, Setup, Mesh, contents)
+        io_define_layered!(ds, Setup, Mesh, contents; layered=layered)
         return ds
     end
     io_write_omega_record(ds, Prog, 0.0, 1)
@@ -468,9 +468,38 @@ const _LAYERED_FIELDS = Dict(
                          ("VelDel2RelVortVertex", ("NVertLayers", "NVertices"), "m-2 s-1", "curl of the velocity Laplacian", L -> L.a.horz.del2RelVortV),
                          ("NormalTransportVelocity", ("NVertLayers", "NEdges"), "m s-1", "normal transport velocity", L -> L.a.transVel),
                          ("ProvPseudoThickness", ("NVertLayers", "NCells"), "m", "provisional pseudo-thickness after horizontal thickness flux", L -> L.a.provH)],
+    # Milestone 4 (forward/omega_layered_column.jl)
+    "VertMix" => [("VertDiff", ("NVertLayersP1", "NCells"), "m2 s-1", "Vertical diffusivity at center of cell and top of layer", L -> L.a.vertDiff),
+                  ("VertVisc", ("NVertLayersP1", "NCells"), "m2 s-1", "Vertical viscosity at center of cell and top of layer", L -> L.a.vertVisc),
+                  ("GradRichNum", ("NVertLayersP1", "NCells"), "1", "Gradient Richardson number", L -> L.a.ri),
+                  ("GradRichNumSmoothed", ("NVertLayersP1", "NCells"), "1", "Smoothed Gradient Richardson number", L -> L.a.riSm)],
+    # KPPMix fields exist (zero) even when KPP is off, as in Omega
+    "KPPMix" => [("OSBLDepth", ("NCells",), "m", "ocean surface boundary layer depth", L -> _kppf(L, :osbl, :sshCell; fill=true)),
+                 ("OSBLDepthIndex", ("NCells",), "", "ocean surface boundary layer depth index", L -> _kpp_index(L)),
+                 ("VertNonLocalFlux", ("NVertLayersP1", "NCells"), "1", "KPP non-local tracer flux profile", L -> _kppf(L, :nonLocal, :bvf; fill=true)),
+                 ("BulkRichardsonNumber", ("NVertLayersP1", "NCells"), "1", "bulk Richardson number", L -> _kppf(L, :riBulk, :bvf; fill=true)),
+                 ("BulkRichardsonShear", ("NVertLayersP1", "NCells"), "m2 s-2", "bulk Richardson shear term", L -> _kppf(L, :riShear, :bvf; fill=true)),
+                 ("UnresolvedShear", ("NVertLayersP1", "NCells"), "m2 s-2", "KPP unresolved shear term Vt2", L -> _kppf(L, :vt2, :bvf; fill=true)),
+                 ("BuoyancyJump", ("NVertLayersP1", "NCells"), "m s-2", "KPP buoyancy jump (density anomaly)", L -> _kppf(L, :bJump, :bvf; fill=true)),
+                 ("TurbulentVelocityScale", ("NVertLayersP1", "NCells"), "m s-1", "KPP turbulent velocity scale", L -> _kppf(L, :wTurb, :bvf; fill=true)),
+                 ("PotentialDensity", ("NVertLayers", "NCells"), "kg m-3", "KPP potential density", L -> _kppf(L, :rho, :sv)),
+                 ("SurfaceFrictionVelocity", ("NCells",), "m s-1", "KPP surface friction velocity u*", L -> _kppf(L, :uStar, :sshCell)),
+                 ("SurfaceBuoyancyFlux", ("NCells",), "m2 s-3", "KPP surface buoyancy flux", L -> _kppf(L, :b0, :sshCell)),
+                 ("KPPLangmuirFactor", ("NCells",), "1", "KPP Langmuir enhancement factor", L -> haskey(L.a, :kpp) ? L.a.kpp.lfac : one.(Array(L.a.sshCell)))],
 )
+# Omega's netCDF fill values (base/FillValues.h): the KPP fields that Omega
+# attaches with FillOnAttach stay at the fill value when KPP is off
+const _FILL_REAL = 9.969209968386869e36
+const _FILL_I4 = Int32(-2147483647)
+const _KPP_FILLED = ("OSBLDepth", "OSBLDepthIndex", "VertNonLocalFlux", "BulkRichardsonNumber",
+                     "BulkRichardsonShear", "UnresolvedShear", "BuoyancyJump", "TurbulentVelocityScale")
+_kppf(L, f, like; fill=false) = haskey(L.a, :kpp) ? getfield(L.a.kpp, f) :
+    fill!(similar(Array(getfield(L.a, like))), fill ? _FILL_REAL : 0.0)
+# Omega's OSBLDepthIndex is 0-based
+_kpp_index(L) = haskey(L.a, :kpp) ? Int32.(Array(L.a.kpp.osblIdx)) .- Int32(1) :
+                fill(_FILL_I4, length(L.a.sshCell))
 
-function io_define_layered!(ds, Setup, Mesh, contents)
+function io_define_layered!(ds, Setup, Mesh, contents; layered=nothing)
     nV = Mesh.VertMesh.nVertLevels
     haskey(ds.dim, "NVertLayersP1") || defDim(ds, "NVertLayersP1", nV + 1)
     haskey(ds.dim, "NVertices") || defDim(ds, "NVertices", Mesh.HorzMesh.DualCells.nVertices)
@@ -481,8 +510,10 @@ function io_define_layered!(ds, Setup, Mesh, contents)
             if name == "SshCell"
                 push!(fields, (name, getter)); continue      # already defined
             end
-            T = startswith(name, "M") && endswith(name, "LayerCell") ? Int32 : Float64
-            defVar(ds, name, T, (dims..., "time");
+            T = (startswith(name, "M") && endswith(name, "LayerCell")) || name == "OSBLDepthIndex" ?
+                Int32 : Float64
+            fv = name in _KPP_FILLED ? (T == Int32 ? _FILL_I4 : _FILL_REAL) : nothing
+            defVar(ds, name, T, (dims..., "time"); fillvalue = fv,
                    attrib = isempty(units) ? ["long_name" => long] :
                                              ["units" => units, "long_name" => long])
             push!(fields, (name, getter))
@@ -502,6 +533,32 @@ function io_define_layered!(ds, Setup, Mesh, contents)
             push!(fields, (n, _ -> v))
         end
         close(fd)
+    end
+    # Forcing, Milestone 4: the tracer forcing fields (when any of the surface
+    # thickness / tracer forcing or penetrating shortwave is on), SurfaceTracerFlux,
+    # and the KPP inputs (ice fraction; 10 m wind with Langmuir turbulence)
+    if "Forcing" in contents && layered !== nothing
+        o = layered_options(layered)
+        if get(o, :trForcing, false)
+            for (i, n) in enumerate(OmegaSfcForcing.SFLUX_NAMES)
+                haskey(ds, n) && continue
+                defVar(ds, n, Float64, ("NCells", "time"); attrib = ["long_name" => n])
+                push!(fields, (n, L -> view(L.a.sflux, i, :)))
+            end
+            nT = size(layered.a.sfcTrFlux, 1)
+            haskey(ds.dim, "NTracers") || defDim(ds, "NTracers", nT)
+            defVar(ds, "SurfaceTracerFlux", Float64, ("NCells", "NTracers", "time");
+                   attrib = ["long_name" => "surface tracer flux for KPP non-local mixing"])
+            push!(fields, ("SurfaceTracerFlux", L -> permutedims(Array(L.a.sfcTrFlux))))
+        end
+        if get(o, :kpp, false)
+            defVar(ds, "IceFraction", Float64, ("NCells", "time"); attrib = ["long_name" => "sea ice fraction"])
+            push!(fields, ("IceFraction", L -> L.a.kpp.iceFrac))
+            if o.kppLangmuir
+                defVar(ds, "WindSpeed10m", Float64, ("NCells", "time"); attrib = ["long_name" => "10 m wind speed"])
+                push!(fields, ("WindSpeed10m", L -> L.a.kpp.wind))
+            end
+        end
     end
     _LAYERED_WRITERS[objectid(ds)] = fields
     return nothing

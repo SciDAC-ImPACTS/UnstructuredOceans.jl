@@ -141,7 +141,7 @@ and the surface stress (projected on the edge normals, Omega
 function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
                       eosParams=(DRhoDT=-0.2, DRhoDS=0.8, RhoT0S0=1000.0),
                       vmixParams=OmegaVertMix.default_vmix_params(), dragCoeff=0.0,
-                      piston=0.0)
+                      piston=0.0, colParams=nothing)
     HM = Mesh.HorzMesh; VM = Mesh.VertMesh
     backend = KA.get_backend(HM.Edges.dcEdge)
     N = VM.nVertLevels
@@ -225,6 +225,8 @@ function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
                (h=z(N, nC), u=z(N, nE), tr=z(nTracers, N, nC),
                 coef=layered_rk4_coefs(_layered_dt(Config), backend)) : nothing,
     )
+    # Milestone 4 column physics (forward/omega_layered_column.jl)
+    a = merge(a, layered_column_arrays(Config, Mesh, opts, colParams, nTracers, backend))
     return OmegaLayered(opts, a, eos)
 end
 
@@ -989,6 +991,7 @@ function layered_thickness_tendency!(L::OmegaLayered, Tend, Prog, Mesh; nthreads
         Tend.tendLayerThickness, a.fluxHEdge, a.transVel, a.wTr, C.nEdgesOnCell, C.edgesOnCell,
         C.edgeSignOnCell, E.dvEdge, C.areaCell, a.minLEB, a.maxLET, a.minLC, a.maxLC, VN, VME,
         Val(o.thickFlux), Val(o.thickVAdv), ndrange=C.nCells)
+    layered_sfc_thickness!(L, Tend, Mesh; nthreads)
 end
 
 """
@@ -1040,6 +1043,7 @@ function layered_tracer_tendency!(L::OmegaLayered, Tend, Prog, Diag, Mesh, dt;
         ol_restoring!(backend, nthreads)(tend, tr, a.climo, a.piston, a.minLC,
                                          Val(o.restoreIdx), ndrange=nC)
     end
+    layered_column_tracer_terms!(L, Tend, Prog, Mesh; nthreads)
     return nothing
 end
 
@@ -1060,12 +1064,7 @@ function layered_vertical_mixing!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFA
     OmegaVertMix.compute_tangential_velocity!(a.vt, u, E.nEdgesOnEdge, a.eoeT, a.woeT; nthreads)
     o.drag === :implicit && layered_ke!(L, u, Mesh; nthreads)
     layered_mom_vert_aux!(L, h, tr, Mesh; nthreads)
-    OmegaVertMix.compute_vert_mix!(a.vertDiff, a.vertVisc, a.ri, a.riSm, a.vmWork, u, a.vt,
-                                   a.bvf, a.zMid,
-                                   (C.nEdgesOnCell, C.edgesOnCell, C.cellsOnCell, E.dcEdge,
-                                    E.dvEdge), a.minLC, a.maxLC, a.maxLET, a.vmixParams;
-                                   shear=o.shear, convective=o.conv,
-                                   ri_smooth_loops=o.riSmoothLoops, nthreads)
+    layered_vert_mix_coeffs!(L, u, Mesh; nthreads)
     if o.velVMix
         OmegaVertMix.vel_vert_mix_implicit!(a.uTmp, u, a.vmWork, a.sv, a.keCell, h, a.vertVisc,
                                             E.cellsOnEdge, a.minLEB, a.maxLET, dt, a.dragParams;
@@ -1096,6 +1095,7 @@ function layered_prepare_step!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFAULT
     layered_transport_aux!(L, Prog.normalVelocity[end], Prog.layerThickness[end], nothing, Mesh,
                            dt; nthreads)
     _copy!(Prog.ssh[end], L.a.sshCell, nthreads)
+    layered_kpp_update!(L, Prog, Mesh; nthreads)       # TimeStepper::updateKPPFields
     return nothing
 end
 
@@ -1295,10 +1295,9 @@ function ocn_physics_layered(Config, Mesh)
           stepper === :se ? "SSHTendencyEnable = true with SplitExplicitRK2 (Omega aborts)" :
                             "SSHTendencyEnable = true (multilayer)")
     thickFlux = on("ThicknessFluxTendencyEnable"; default=true)
-    check(stepper === :se && !thickFlux, "ThicknessFluxTendencyEnable = false with SplitExplicitRK2")
 
     pv, ke = on("PVTendencyEnable"; default=true), on("KETendencyEnable"; default=true)
-    check(pv != ke, "PVTendencyEnable=$pv / KETendencyEnable=$ke (only both on or both off is ported)")
+    check(!pv && ke, "KETendencyEnable without PVTendencyEnable (multilayer)")
     del2 = on("VelDiffTendencyEnable"); del4 = on("VelHyperDiffTendencyEnable")
     check((del2 || del4) && on("MeshScalingEnable", get(O, "HorzMesh", Dict())),
           "HorzMesh.MeshScalingEnable")
@@ -1346,8 +1345,6 @@ function ocn_physics_layered(Config, Mesh)
     Bk = get(VMx, "Background", Dict()); Cv = get(VMx, "Convective", Dict())
     Sh = get(VMx, "Shear", Dict())
     conv = on("Enable", Cv; default=true); shear = on("Enable", Sh; default=true)
-    check(on("Enable", get(VMx, "KPP", Dict())), "VertMix.KPP (KPP mixing)")
-    check(on("KPPNonLocalTracerFluxTendencyEnable"), "KPPNonLocalTracerFluxTendencyEnable")
     vmixParams = OmegaVertMix.default_vmix_params(
         BackDiff=_cfg_float(get(Bk, "Diffusivity", 1e-5)),
         BackVisc=_cfg_float(get(Bk, "Viscosity", 1e-4)),
@@ -1377,10 +1374,9 @@ function ocn_physics_layered(Config, Mesh)
     # tracer del4 with a zero coefficient adds exactly nothing in Omega
     check(on("TracerHyperDiffTendencyEnable") && _cfg_float(get(T, "EddyDiff4", 0.0)) != 0,
           "TracerHyperDiffTendencyEnable with EddyDiff4 != 0 (tracer del4)")
-    check(on("SfcTracerForcingTendencyEnable"), "SfcTracerForcingTendencyEnable")
-    check(on("SfcThicknessForcingTendencyEnable"), "SfcThicknessForcingTendencyEnable")
     check(on("FrazilTendencyEnable"), "FrazilTendencyEnable")
-    check(on("Enable", get(T, "PenetratingShortwaveTendency", Dict())), "PenetratingShortwaveTendency")
+    # surface tracer/thickness forcing, penetrating shortwave, KPP (Milestone 4)
+    copts, cparams = layered_column_physics(O, T, names, nT, (velVMix, trVMix), unsupported)
     restore = nT > 0 && on("SurfaceTracerRestoringEnable")
     SR = get(O, "SurfaceRestoring", Dict())
     restoreIdx = Int[]
@@ -1414,9 +1410,11 @@ function ocn_physics_layered(Config, Mesh)
             sfcStress=on("SfcStressForcingTendencyEnable"),
             restore=restore && !isempty(restoreIdx), restoreIdx=Tuple(restoreIdx),
             velVMix=velVMix, trVMix=trVMix, shear=shear, conv=conv, riSmoothLoops=riLoops,
-            drag=drag, iTemp=Int(iTemp), iSalt=Int(iSalt),
+            drag=drag, iTemp=Int(iTemp), iSalt=Int(iSalt), ke=ke,
             keepTend="NormalVelocityTend" in _layered_history_contents(Config))
+    opts = merge(opts, copts)
     L = OmegaLayered(Config, Mesh, opts; nTracers=nT, eosParams=eosParams,
-                     vmixParams=vmixParams, dragCoeff=dragCoeff, piston=piston)
+                     vmixParams=vmixParams, dragCoeff=dragCoeff, piston=piston,
+                     colParams=cparams)
     return (layered=L,)
 end
