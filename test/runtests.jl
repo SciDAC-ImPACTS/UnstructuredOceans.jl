@@ -9,9 +9,13 @@ const _cuda_ext_loaded = !isnothing(Base.get_extension(UnstructuredOceans, :Unst
 const _has_gpu = _cuda_ext_loaded && try (GPU(); true) catch; false end
 
 # Self-contained test files that define their own globals (`const NV`, `build_mesh`,
-# ...) run in a fresh module each, so their definitions cannot collide.
-include_isolated(file) =
-    Base.include(Module(gensym(basename(file))), joinpath(@__DIR__, file))
+# ...) run in a fresh module each, so their definitions cannot collide. The module
+# gets its own `include` (as a `module` block would) for files that include others.
+function include_isolated(file)
+    m = Module(gensym(basename(file)))
+    Core.eval(m, :(include(path) = Base.include($m, path)))
+    Base.include(m, joinpath(@__DIR__, file))
+end
 
 @testset "UnstructuredOceans" begin
 
@@ -25,6 +29,12 @@ include_isolated(file) =
         include_isolated("ocn/test_Del4.jl")
         include_isolated("ocn/test_SplitExplicit.jl")
         include_isolated("ocn/test_Tracers.jl")
+    end
+
+    # Omega column physics (EOS, tridiagonal solver, vertical coordinate,
+    # vertical mixing, pressure gradient) incl. AD-vs-FD checks; ~12 min on CPU
+    @testset "Omega M3 standalone physics" begin
+        include_isolated("ocn/omega_m3/runtests_m3.jl")
     end
 
     if _has_gpu
