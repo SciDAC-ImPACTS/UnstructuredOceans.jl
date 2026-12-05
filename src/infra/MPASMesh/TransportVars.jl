@@ -6,8 +6,14 @@
 # `TimeStepper::prescribeVelocity`). Everything is computed once on the host and
 # then moved to the model backend; none of it is differentiated.
 
-# Omega GlobalConstants: REarth = pcd::mean_radius
-const OMEGA_REARTH = 6371008.7714
+# Omega GlobalConstants: REarth = pcd::mean_radius = (2a + b)/3 with the GRS80
+# semi-axes of share/util_cxx/pcd_const.h (a = 6378137 m, b = 6356752.3141 m),
+# i.e. 6371008.771366667 m. Use the same expression, not a rounded literal: the
+# spherical SecondDerivativeOnCell divides the cell/vertex coordinates by this
+# radius and its 6x6 least-squares normal matrix has cond ~1e19-1e23 on 60-480 km
+# meshes, so a 5e-12 relative change of the radius moves the advection
+# coefficients by up to 3e-4 and the transported tracers by ~1e-6.
+const OMEGA_REARTH = (2.0 * 6378137.0 + 6356752.3141) / 3.0
 
 """
     TransportVars

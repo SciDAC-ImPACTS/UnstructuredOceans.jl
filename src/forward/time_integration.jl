@@ -369,8 +369,16 @@ function ocn_timestep(dt,
 
     @pack! Prog = ssh, normalVelocity, layerThickness, tracers
 
-    diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
     advance_sim_time!(simTime, dt, backend)
+    # Omega RungeKutta4Stepper::doStep ends with prepareNextStep, which prescribes
+    # the state at the new time t^{n+1} before the auxiliary state is recomputed
+    # (and before the step is written out). Without this the stored velocity is the
+    # one prescribed at t^n (all momentum tendencies are off), so a history record
+    # lags Omega's by one step. Transport is unchanged: the next step prescribes
+    # the same t^{n+1} velocity again at its first stage.
+    prescribe_velocity!(normalVelocity[end], Mesh, simTime, dt, Val(cPrescribe[1]),
+                        prescribeVelocity; nthreads=nthreads)
+    diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
 end
 
 # Omega TimeStepper::weightTracers: acc = φ h
