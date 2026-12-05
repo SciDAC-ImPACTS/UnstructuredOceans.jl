@@ -121,7 +121,7 @@ function _vector_invariant!(Tend, Prog, Diag, Mesh, ::Val{withF};
     pvflux! = pv_flux_tendency_kernel!(backend, nthreads)
     pvflux!(tendNormalVelocity, thicknessFlux, potentialVorticityVertex,
             nEdgesOnEdge, edgesOnEdge, weightsOnEdge, verticesOnEdge,
-            maxLevelEdge.Top, ndrange=nEdges)
+            boundaryEdge, maxLevelEdge.Top, ndrange=nEdges)
 
     # 3. Kinetic-energy gradient ---------------------------------------------
     keg! = kinetic_energy_gradient_kernel!(backend, nthreads)
@@ -204,6 +204,9 @@ end
 # with F the thickness flux and q̄ = ½(q_e + q_{e'}) the edge-averaged PV, each
 # edge PV being ½ of its two vertices. Generalizes coriolis_force_tendency_kernel!
 # (which is the h→const, ζ→0 special case Σ w f u).
+# Wall edges get no tendency (no-normal-flow), as in coriolis_force_tendency_kernel!
+# and Omega, where PotentialVortHAdvOnEdge covers only layers active on both sides
+# of the edge (an empty range on walls) and multiplies by EdgeMask (0 on walls).
 @kernel function pv_flux_tendency_kernel!(tendency,
                                           @Const(thicknessFlux),
                                           @Const(potentialVorticityVertex),
@@ -211,10 +214,11 @@ end
                                           @Const(edgesOnEdge),
                                           @Const(weightsOnEdge),
                                           @Const(verticesOnEdge),
+                                          @Const(boundaryEdge),
                                           @Const(maxLevelEdgeTop))
     iEdge = @index(Global, Linear)
 
-    @inbounds nLevels = maxLevelEdgeTop[iEdge]
+    @inbounds nLevels = boundaryEdge[iEdge] == 1 ? 0 : maxLevelEdgeTop[iEdge]
     @inbounds v1 = verticesOnEdge[1, iEdge]
     @inbounds v2 = verticesOnEdge[2, iEdge]
 
