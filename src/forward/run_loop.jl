@@ -181,7 +181,7 @@ function ocn_run_loop_fwd!(viscDel2, timestep, Prog, Diag, Tend, Mesh, integrato
 end
 
 """
-    OceanModel{TS<:timeStepper}(Prog, Diag, Tend, Mesh, dt)
+    OceanModel{TS<:timeStepper}(Prog, Diag, Tend, Mesh, dt; viscDel2=nothing)
 
 All state advanced by the forward model, bundled into a single mutable struct so
 it can be checkpointed by [Checkpointing.jl](https://github.com/Argonne-National-Laboratory/Checkpointing.jl).
@@ -189,31 +189,40 @@ it can be checkpointed by [Checkpointing.jl](https://github.com/Argonne-National
 The time integrator is carried as the type parameter `TS` (e.g.
 `OceanModel(RungeKutta4, Prog, Diag, Tend, Mesh, dt)`) so [`ocn_step!`](@ref) can
 dispatch on it without storing a runtime field. `dt` is the step size as a
-length-1 device array. Used as the evolving unit of state in the checkpointed
-reverse-mode adjoint; see [`ocn_run_loop_checkpointed!`](@ref).
+length-1 device array. `viscDel2` is an optional Laplacian viscosity (a length-1
+device array) passed to every step; `nothing` (the default) uses the mesh value
+`Mesh.HorzMesh.Edges.momentumDel2`. Giving the model and its shadow distinct
+`viscDel2` arrays makes [`ocn_run_loop_checkpointed!`](@ref) accumulate
+``\\partial J/\\partial \\nu_2`` into the shadow's array. Used as the evolving unit of
+state in the checkpointed reverse-mode adjoint; see
+[`ocn_run_loop_checkpointed!`](@ref).
 """
-mutable struct OceanModel{TS<:timeStepper, P, D, T, M, V}
+mutable struct OceanModel{TS<:timeStepper, P, D, T, M, V, VD}
     Prog::P
     Diag::D
     Tend::T
     Mesh::M
     dt::V
+    viscDel2::VD    # length-1 device array, or `nothing` for the mesh viscosity
 end
 
-function OceanModel(::Type{TS}, Prog, Diag, Tend, Mesh, dt) where {TS<:timeStepper}
-    OceanModel{TS, typeof(Prog), typeof(Diag), typeof(Tend), typeof(Mesh), typeof(dt)}(
-        Prog, Diag, Tend, Mesh, dt)
+function OceanModel(::Type{TS}, Prog, Diag, Tend, Mesh, dt;
+                    viscDel2=nothing) where {TS<:timeStepper}
+    OceanModel{TS, typeof(Prog), typeof(Diag), typeof(Tend), typeof(Mesh), typeof(dt),
+               typeof(viscDel2)}(Prog, Diag, Tend, Mesh, dt, viscDel2)
 end
 
 """
     ocn_step!(model::OceanModel)
 
 Advance an [`OceanModel`](@ref) in place by one timestep, using the integrator
-carried in its type parameter. This single-step form is the unit the checkpointed
-adjoint differentiates one step at a time; returns `nothing`.
+carried in its type parameter and the model's `viscDel2`. This single-step form is
+the unit the checkpointed adjoint differentiates one step at a time; returns
+`nothing`.
 """
 function ocn_step!(model::OceanModel{TS}) where {TS<:timeStepper}
-    ocn_timestep(model.dt, model.Prog, model.Diag, model.Tend, model.Mesh, TS)
+    ocn_timestep(model.dt, model.Prog, model.Diag, model.Tend, model.Mesh, TS;
+                 viscDel2=model.viscDel2)
     return nothing
 end
 
@@ -241,6 +250,12 @@ Advance an [`OceanModel`](@ref) `nsteps` steps under a Checkpointing.jl `scheme`
 (Revolve), differentiating a single [`ocn_step!`](@ref) at a time so each Enzyme
 tape is freed before the next — bounding device-heap use during the reverse
 sweep.
+
+The viscosity is always differentiated through a separate array, never through
+the (inactive) mesh's `momentumDel2`, so the model's viscosity is unchanged by the
+call. If `model` and `d_model` carry distinct `viscDel2` arrays (see
+[`OceanModel`](@ref)), `d_model.viscDel2` receives ``\\partial J/\\partial \\nu_2``;
+otherwise a copy of the mesh viscosity with a discarded zero shadow is used.
 
 This is a function stub; the method is provided by the `UnstructuredOceansCheckpointingExt`
 extension (requires `Checkpointing` and `Enzyme` loaded alongside `UnstructuredOceans`). Before

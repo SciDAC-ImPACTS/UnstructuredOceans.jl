@@ -69,6 +69,12 @@ state. The runnable references are
 `examples/barotropic_gyre/enzyme_test.jl` and
 `examples/inertial_gravity_wave/enzyme_test.jl`.
 
+The checkpointed loop differentiates the viscosity through a separate array, so
+the mesh's `momentumDel2` is never modified by a reverse sweep. To also get
+``\partial J/\partial \nu_2``, give the model and its shadow distinct length-1
+arrays, `OceanModel(…; viscDel2 = [ν₂])` and `OceanModel(…; viscDel2 = [0.0])`
+(device arrays on a GPU); the shadow's array holds the derivative on return.
+
 The resulting adjoint fields are spatially coherent and free of boundary
 artefacts:
 
