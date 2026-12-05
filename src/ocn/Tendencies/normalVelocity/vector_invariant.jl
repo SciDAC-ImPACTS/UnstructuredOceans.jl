@@ -72,9 +72,10 @@ function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
     @pack! Tend = tendNormalVelocity
 end
 
-# Kinetic energy on cells: K_i = (1/A_i) Σ_{e∈EC(i)} (1/8) · dc_e · dv_e · u_e².
-# The per-edge area ¼·dc·dv sums to the cell area (Σ ¼ dc dv / A = 1), so the ⅛
-# coefficient makes K = ½|u|² for a uniform velocity field (the MPAS convention).
+# Kinetic energy on cells: K_i = (1/A_i) Σ_{e∈EC(i)} (1/4) · dc_e · dv_e · u_e².
+# The per-edge area ¼·dc·dv sums to the cell area (Σ ¼ dc dv / A = 1) and, for a
+# uniform flow U, the edge-normal components u_e = U cos α_e have mean square ½U²,
+# so K = ½|U|² (MPAS-Ocean and Omega KineticAuxVars use the same ¼ coefficient).
 @kernel function kinetic_energy_cell!(kineticEnergyCell,
                                       @Const(normalVelocity),
                                       @Const(nEdgesOnCell),
@@ -90,7 +91,8 @@ end
         @inbounds for i in 1:nEdgesOnCell[iCell]
             iEdge = edgesOnCell[i, iCell]
             u = normalVelocity[k, iEdge]
-            acc += 0.125 * dcEdge[iEdge] * dvEdge[iEdge] * u * u
+            # K = (1/A) Σ ½(dc·dv) · ½u²  (MPAS-Ocean / Omega KineticAuxVars)
+            acc += 0.25 * dcEdge[iEdge] * dvEdge[iEdge] * u * u
         end
         @inbounds kineticEnergyCell[k, iCell] = acc * invArea
     end

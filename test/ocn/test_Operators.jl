@@ -212,7 +212,10 @@ end
     @test maximum(abs, pv[1, interior_v] .- expected[interior_v]) /
           max(maximum(abs, expected[interior_v]), eps()) < 1e-10
 
-    # kinetic_energy_cell!: zero velocity -> 0; uniform velocity -> ½u² interior.
+    # kinetic_energy_cell!: zero velocity -> 0. Every edge normal velocity = uc (not a
+    # physical uniform flow) gives KE = ¼ Σ dc·dv·uc² / A = uc², since Σ dc·dv = 4A on a
+    # regular hex (Omega/MPAS KE coefficient ¼; physical uniform flow -> ½U² is checked
+    # in phase3_verify.jl).
     kez  = KA.zeros(backend, Float64, nVertLevels, nCells)
     uvel = KA.zeros(backend, Float64, nVertLevels, nEdges)
     kke! = NV.kinetic_energy_cell!(backend, nthreads)
@@ -227,7 +230,7 @@ end
          ndrange=(nCells, nVertLevels))
     kez = Array(kez)
     interior_c = [c for c in 1:nCells if all(PrimaryCells.edgesOnCell[1:PrimaryCells.nEdgesOnCell[c], c] .!= 0)]
-    @test maximum(abs, kez[:, interior_c] .- 0.5*uc^2) / (0.5*uc^2) < 1e-10
+    @test maximum(abs, kez[:, interior_c] .- uc^2) / uc^2 < 1e-10
     @test minimum(kez) >= 0.0
 end
 
