@@ -97,7 +97,7 @@ function check_reconstructions()
     pv = KA.zeros(backend, Float64, nVertLevels, nVertices)
     hv_dev = KA.zeros(backend, Float64, nVertLevels, nVertices); copyto!(hv_dev, reshape(repeat(hv[1,:], nVertLevels), nVertLevels, nVertices) )
     kp! = NV.potential_vorticity_vertex!(backend, UnstructuredOceans.DEFAULT_NTHREADS)
-    kp!(pv, relVort, hv_dev, DualCells.fᵛ, nVertices, ndrange=(nVertices, nVertLevels))
+    kp!(pv, relVort, hv_dev, DualCells.fᵛ, nVertices, Val(true), ndrange=(nVertices, nVertLevels))
     pv = Array(pv)
     fv = DualCells.fᵛ
     expected = [hv[1,v] > 0 ? fv[v]/hv[1,v] : 0.0 for v in 1:nVertices]

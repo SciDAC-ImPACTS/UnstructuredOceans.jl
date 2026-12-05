@@ -9,6 +9,13 @@ abstract type Coriolis end
 # define the supported coriolis formulations to dispatch on
 abstract type linearCoriolis <: Coriolis end
 
+# No Coriolis/advection term: the base tendency of the split-explicit stepper when
+# the momentum scheme is `linearCoriolis` (the stepper adds Σ w f u itself).
+abstract type noCoriolis <: Coriolis end
+
+horizontal_advection_and_coriolis_tendency!(Tend, Prog, Diag, Mesh, ::Type{noCoriolis};
+                                            nthreads=DEFAULT_NTHREADS) = nothing
+
 function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
                                                      Prog::PrognosticVars,
                                                      Diag::DiagnosticVars,

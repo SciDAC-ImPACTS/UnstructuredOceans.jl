@@ -20,12 +20,71 @@ The reconstructions (KE on cells, thickness and PV on vertices) are stored in
 """
 abstract type vectorInvariant <: Coriolis end
 
+"""
+Vector-invariant momentum advection with the Coriolis term split out, as Omega's
+split/unsplit RK2 steppers use it (`CoriolisTendMode::Separate`): the PV flux uses
+relative vorticity only, ``q = \\zeta/h_v``, and the planetary part is the linear
+TRiSK term ``\\sum_{e'} w_{e,e'} f_{e'} u_{e'}`` (Omega
+`CoriolisAccelerationOnEdge`, identical to `linearCoriolis`).
+"""
+abstract type vectorInvariantSplit <: Coriolis end
+
+"""
+The relative-vorticity part of [`vectorInvariantSplit`](@ref) alone (PV flux with
+``q = \\zeta/h_v`` plus the KE gradient, no planetary term). This is Omega's
+velocity tendency under `CoriolisTendMode::Separate`, to which the split-explicit
+stepper adds the linear Coriolis term of the iterated baroclinic velocity
+(`doBaroclinicCoriolisIteration`).
+"""
+abstract type vectorInvariantRelative <: Coriolis end
+
+function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
+                                                     Prog::PrognosticVars,
+                                                     Diag::DiagnosticVars,
+                                                     Mesh::Mesh,
+                                                     ::Type{vectorInvariantRelative};
+                                                     nthreads=DEFAULT_NTHREADS)
+    _vector_invariant!(Tend, Prog, Diag, Mesh, Val(false); nthreads=nthreads)
+end
+
+"""
+    split_base_coriolis(coriolis) -> Coriolis type
+
+The momentum scheme with its linear Coriolis term ``\\sum w f u`` removed, for the
+split-explicit stepper (Omega `Tendencies::setModeSplit(CoriolisTendMode::Separate)`).
+The full-PV `vectorInvariant` form cannot be separated and is rejected.
+"""
+split_base_coriolis(::Type{vectorInvariantSplit})    = vectorInvariantRelative
+split_base_coriolis(::Type{vectorInvariantRelative}) = vectorInvariantRelative
+split_base_coriolis(::Type{linearCoriolis})          = noCoriolis
+split_base_coriolis(::Type{noCoriolis})              = noCoriolis
+split_base_coriolis(::Type{C}) where {C} = throw(ArgumentError(
+    "momentum scheme $C cannot be split from the Coriolis term; use " *
+    "vectorInvariantSplit or linearCoriolis with SplitExplicitRK2"))
+
+function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
+                                                     Prog::PrognosticVars,
+                                                     Diag::DiagnosticVars,
+                                                     Mesh::Mesh,
+                                                     ::Type{vectorInvariantSplit};
+                                                     nthreads=DEFAULT_NTHREADS)
+    _vector_invariant!(Tend, Prog, Diag, Mesh, Val(false); nthreads=nthreads)
+    horizontal_advection_and_coriolis_tendency!(Tend, Prog, Diag, Mesh, linearCoriolis;
+                                                nthreads=nthreads)
+end
+
 function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
                                                      Prog::PrognosticVars,
                                                      Diag::DiagnosticVars,
                                                      Mesh::Mesh,
                                                      ::Type{vectorInvariant};
                                                      nthreads=DEFAULT_NTHREADS)
+    _vector_invariant!(Tend, Prog, Diag, Mesh, Val(true); nthreads=nthreads)
+end
+
+# PV flux + KE gradient; `Val(true)` puts planetary vorticity in the PV.
+function _vector_invariant!(Tend, Prog, Diag, Mesh, ::Val{withF};
+                            nthreads=DEFAULT_NTHREADS) where {withF}
     backend = KA.get_backend(Tend.tendNormalVelocity)
 
     @unpack HorzMesh, VertMesh = Mesh
@@ -56,7 +115,7 @@ function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
 
     pv! = potential_vorticity_vertex!(backend, nthreads)
     pv!(potentialVorticityVertex, relativeVorticity, layerThicknessVertex, fᵛ,
-        nVertices, ndrange=(nVertices, nVertLevels))
+        nVertices, Val(withF), ndrange=(nVertices, nVertLevels))
 
     # 2. PV-flux Coriolis/advection ------------------------------------------
     pvflux! = pv_flux_tendency_kernel!(backend, nthreads)
@@ -127,13 +186,14 @@ end
                                              @Const(relativeVorticity),
                                              @Const(layerThicknessVertex),
                                              @Const(fᵛ),
-                                             arrayLength)
+                                             arrayLength,
+                                             ::Val{withF}) where {withF}
     iVertex, k = @index(Global, NTuple)
     if iVertex < arrayLength + 1
         @inbounds hv = layerThicknessVertex[k, iVertex]
         if hv > 0.0
             @inbounds potentialVorticityVertex[k, iVertex] =
-                (fᵛ[iVertex] + relativeVorticity[k, iVertex]) / hv
+                ((withF ? fᵛ[iVertex] : 0.0) + relativeVorticity[k, iVertex]) / hv
         else
             @inbounds potentialVorticityVertex[k, iVertex] = 0.0
         end

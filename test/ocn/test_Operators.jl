@@ -205,7 +205,7 @@ end
     copyto!(hv_dev, repeat(reshape(hv[1, :], 1, nVertices), nVertLevels, 1))
     pv = KA.zeros(backend, Float64, nVertLevels, nVertices)
     kpv! = NV.potential_vorticity_vertex!(backend, nthreads)
-    kpv!(pv, relVort, hv_dev, DualCells.fᵛ, nVertices, ndrange=(nVertices, nVertLevels))
+    kpv!(pv, relVort, hv_dev, DualCells.fᵛ, nVertices, Val(true), ndrange=(nVertices, nVertLevels))
     pv = Array(pv)
     fv = Array(DualCells.fᵛ)
     expected = [hv[1, v] > 0 ? fv[v] / hv[1, v] : 0.0 for v in 1:nVertices]

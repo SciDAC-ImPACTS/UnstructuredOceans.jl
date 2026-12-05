@@ -69,7 +69,7 @@ Keyword arguments:
 Returns `nothing`; `Prog` holds the final state on return.
 """
 function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simulationAlarm, outputAlarm;
-                      print_interval=500, output_ds=nothing)
+                      print_interval=500, output_ds=nothing, physics=(;), simTime=nothing)
     Mesh = Setup.mesh
 
     total_ms    = Dates.value(Millisecond(simulationAlarm.ringTime - clock.startTime))
@@ -91,7 +91,7 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
 
     while !is_ringing(simulationAlarm)
         advance!(clock)
-        ocn_timestep(timestep, Prog, Diag, Tend, Mesh, integrator)
+        ocn_timestep(timestep, Prog, Diag, Tend, Mesh, integrator; physics..., simTime=simTime)
         step += 1
 
         if step % print_interval == 0
