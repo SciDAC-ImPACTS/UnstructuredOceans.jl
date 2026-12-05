@@ -44,3 +44,5 @@ docs/Manifest.toml
 # Build products of omega_pgrad_oracle/build.sh
 test/ocn/omega_m3/omega_pgrad_oracle/gen/
 *.so
+# Omega multilayer (column) test inputs and Omega reference records (small)
+!test/ocn/omega_layered/*/*.nc
