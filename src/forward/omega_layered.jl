@@ -156,7 +156,13 @@ function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
     bot === nothing && error("BottomGeomDepth not found in $vert_fp")
     w = _read_host(vert_fp, "VertCoordMovementWeights", 1)
     (w === nothing || length(w) != N || sum(w) < 0 || all(==(0), w)) && (w = ones(N))
-    sfcP = _read_host(init_fp, "SurfacePressure", 1)
+    # (Omega reads InitialState only for StartType StartUp; a run continued
+    # from a restart takes SurfacePressure from the restart file, see
+    # `restart_read!`, and may have no initial-state file at all)
+    startType = lowercase(string(get(get(Config.namelist.dict["omega"], "TimeIntegration", Dict()),
+                                     "StartType", "StartUp")))
+    sfcP = startType == "startup" || isfile(init_fp) ? _read_host(init_fp, "SurfacePressure", 1) :
+           nothing
     sfcP === nothing && (sfcP = zeros(nC))
     # TracersMonthlySurfClimoCell (NCells, NTracers) in the file -> (nTracers, nCells)
     climo = zeros(max(nTracers, 1), nC)
@@ -1102,28 +1108,34 @@ function layered_prepare_step!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFAULT
 end
 
 """
-    layered_init!(L, Prog, Mesh, dt)
+    layered_init!(L, Prog, Mesh, dt; read_restart=false)
 
-SplitExplicitRK2Stepper::prepareFirstStep for a cold start: prepareNextStep,
-then initializeBarotropicPressure and computeVelocitySplit on every time level.
+SplitExplicitRK2Stepper::prepareFirstStep: prepareNextStep, then (cold start)
+initializeBarotropicPressure and computeVelocitySplit on every time level. After
+a restart (`read_restart = true`) the barotropic pressure anomaly and velocity
+read from the restart file are kept (Omega `initializeStateFromInput` with
+ReadRestart).
 """
 function layered_init!(L::OmegaLayered, Prog::PrognosticVars, Mesh, dt;
-                       nthreads=DEFAULT_NTHREADS)
-    # unsplit steppers: prepareFirstStep = prepareNextStep (omega_layered_unsplit.jl)
+                       read_restart::Bool=false, nthreads=DEFAULT_NTHREADS)
+    # unsplit steppers: prepareFirstStep = prepareNextStep (omega_layered_unsplit.jl);
+    # nothing of a restart is kept besides the state
     _layered_stepper(L) === :se || return layered_init_unsplit!(L, Prog, Mesh, dt; nthreads)
     a = L.a
     VN, _, _ = _val_sizes(Mesh)
     E = Mesh.HorzMesh.Edges; C = Mesh.HorzMesh.PrimaryCells
     backend = KA.get_backend(Prog.ssh[end])
     layered_prepare_step!(L, Prog, Mesh, dt; nthreads)
-    ol_btr_pressure_init!(backend, nthreads)(a.btrPACur, a.pInt, a.sfcP, a.botDepth, a.maxLC,
-                                             ndrange=C.nCells)
-    _copy!(a.btrPANext, a.btrPACur, nthreads)
-    for lev in eachindex(Prog.normalBarotropicVelocity)
-        ol_velocity_split!(backend, nthreads)(Prog.normalBarotropicVelocity[lev],
-                                              Prog.normalVelocity[end], Prog.layerThickness[end],
-                                              E.cellsOnEdge, a.minLEB, a.maxLET, VN,
-                                              ndrange=E.nEdges)
+    if !read_restart
+        ol_btr_pressure_init!(backend, nthreads)(a.btrPACur, a.pInt, a.sfcP, a.botDepth, a.maxLC,
+                                                 ndrange=C.nCells)
+        _copy!(a.btrPANext, a.btrPACur, nthreads)
+        for lev in eachindex(Prog.normalBarotropicVelocity)
+            ol_velocity_split!(backend, nthreads)(Prog.normalBarotropicVelocity[lev],
+                                                  Prog.normalVelocity[end], Prog.layerThickness[end],
+                                                  E.cellsOnEdge, a.minLEB, a.maxLET, VN,
+                                                  ndrange=E.nEdges)
+        end
     end
     for lev in eachindex(Prog.ssh)
         _copy!(Prog.ssh[lev], a.sshCell, nthreads)

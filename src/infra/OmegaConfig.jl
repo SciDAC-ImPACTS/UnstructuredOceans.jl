@@ -80,7 +80,7 @@ function omega_to_internal(raw::AbstractDict)
 
     namelist = Dict{Any,Any}(
         "time_management" => Dict{Any,Any}(
-            "config_do_restart" => false,
+            "config_do_restart" => lowercase(string(get(TI, "StartType", "StartUp"))) != "startup",
             "config_start_time" => start_time,
             "config_stop_time" => stop_time,
             "config_run_duration" => run_duration,
@@ -141,13 +141,52 @@ function omega_to_internal(raw::AbstractDict)
             "reference_time" => start_time,
             "contents" => get(hist, "Contents", Any[]),
             "naming" => "omega",
+            "if_exists" => lowercase(string(get(hist, "IfExists", "replace"))),
         ),
+        # other history-like write streams (e.g. Polaris' HistoryBeforeRestart);
+        # see `ExtraHistory` in OutPut.jl
+        "extra_outputs" => omega_extra_outputs(IO),
     )
     forcing = _get(IO, "Forcing"; default=nothing)
     if forcing !== nothing && lowercase(string(get(forcing, "FreqUnits", "Never"))) != "never"
         streams["forcing"] = Dict{Any,Any}("filename_template" => forcing["Filename"])
     end
     return namelist, streams
+end
+
+"""
+    omega_extra_outputs(IOStreams) -> Vector{Dict}
+
+The Omega write streams other than `History` and `RestartWrite` that write on
+a period (`FreqUnits` a time unit): name, filename, period, the optional
+`UseStartEnd` window, contents and `IfExists`. Streams that never write
+(`FreqUnits: Never`, e.g. Default.yml's Highfreq) are left out.
+"""
+function omega_extra_outputs(IO::AbstractDict)
+    out = Dict{Any,Any}[]
+    for name in sort(collect(string.(keys(IO))))
+        name in ("History", "RestartWrite") && continue
+        st = IO[name]
+        st isa AbstractDict || continue
+        lowercase(string(get(st, "Mode", "read"))) == "write" || continue
+        units = lowercase(string(get(st, "FreqUnits", "never")))
+        units == "never" && continue
+        period = _omega_period(get(st, "Freq", 1), units)
+        period === nothing &&
+            error("IOStreams.$name: FreqUnits \"$units\" is not supported for a history stream")
+        fname = string(get(st, "Filename", "$name.nc"))
+        occursin('$', fname) &&
+            error("IOStreams.$name: Filename templates (\"$fname\") are not supported yet")
+        d = Dict{Any,Any}("name" => name, "filename" => fname, "interval" => period,
+                          "contents" => get(st, "Contents", Any[]),
+                          "if_exists" => lowercase(string(get(st, "IfExists", "fail"))))
+        if Bool(get(st, "UseStartEnd", false))
+            d["start_time"] = string(st["StartTime"])
+            d["end_time"] = string(st["EndTime"])
+        end
+        push!(out, d)
+    end
+    return out
 end
 
 """

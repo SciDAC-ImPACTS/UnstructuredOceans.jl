@@ -120,7 +120,9 @@ function PrognosticVars(config::GlobalConfig, mesh::Mesh; backend=KA.CPU())
     do_restart = config_get(timeManagementConfig, "config_do_restart")
     
     if do_restart
-        ArgumentError("restart not yet supported")
+        # Omega StartType Continue/Branch/Hybrid: the state is the Restart field
+        # group of the RestartRead file (see infra/Restart.jl, restart_read!)
+        input_filename = restart_input_filename(config)
     else
         inputConfig = config_get(config.streams, "input")
         input_filename = config_get(inputConfig, "filename_template")
