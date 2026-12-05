@@ -41,10 +41,12 @@ Setup, Diag, Tend, Prog = ocn_init(config; backend = backend)
 | AMD    | `AMDGPU` | `UnstructuredOceansAMDGPUExt`  |
 | Intel  | `oneAPI` | `UnstructuredOceansoneAPIExt`  |
 
-The command-line driver exposes the NVIDIA path directly:
+The command-line driver exposes the NVIDIA path directly. CUDA is a weak
+dependency of the package, so run the driver in the examples environment, which
+includes it:
 
 ```bash
-julia --project=. src/driver/mpas_ocean.jl <config.yml> cuda
+julia --project=examples src/driver/mpas_ocean.jl <config.yml> cuda
 ```
 
 ## Moving data between host and device

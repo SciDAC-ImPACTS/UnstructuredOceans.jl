@@ -11,14 +11,26 @@ An ocean model capable of running on irregular, non-rectilinear, TRiSK-based mes
 git clone https://github.com/SciDAC-ImPACTS/UnstructuredOceans.jl UnstructuredOceans.jl
 cd UnstructuredOceans.jl
 julia --project=. -e 'using Pkg; Pkg.instantiate()'
+julia --project=examples -e 'using Pkg; Pkg.instantiate()'   # examples, GPU (CUDA) and AD
 ```
 
-Run the wind-driven barotropic gyre example (a shipped verification case) on the
-CPU, or append `cuda` to run on an NVIDIA GPU:
+Run the wind-driven barotropic gyre example (a verification case) on the CPU,
+or append `cuda` to run on an NVIDIA GPU. On first use `run.sh` generates the
+10 km mesh and initial state with [Polaris](https://github.com/E3SM-Project/polaris)
+(set `POLARIS_LOAD_SCRIPT` to your `load_polaris_*.sh` if `python` cannot import
+`polaris`), writes `examples/barotropic_gyre/10km/config.yml`, and runs the
+730-day spin-up:
 
 ```bash
-julia --project=. src/driver/mpas_ocean.jl examples/barotropic_gyre/10km/config.yml
-julia --project=. src/driver/mpas_ocean.jl examples/barotropic_gyre/10km/config.yml cuda
+bash examples/barotropic_gyre/run.sh
+bash examples/barotropic_gyre/run.sh cuda
+```
+
+Once the inputs exist, the driver can also be run directly:
+
+```bash
+julia --project=examples src/driver/mpas_ocean.jl examples/barotropic_gyre/10km/config.yml
+julia --project=examples src/driver/mpas_ocean.jl examples/barotropic_gyre/10km/config.yml cuda
 ```
 
 ## Features

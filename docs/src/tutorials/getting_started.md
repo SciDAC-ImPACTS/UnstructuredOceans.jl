@@ -9,31 +9,43 @@ This tutorial walks through running your first UnstructuredOceans simulation: a 
 By the end you will have integrated the shallow-water equations forward in time
 and written the result to a NetCDF file.
 
-We will use the ready-made inputs under `examples/barotropic_gyre/`, so no mesh
-generation is required — each resolution directory already ships a
-`culled_mesh.nc` and `initial_state.nc`.
+The case lives under `examples/barotropic_gyre/`. Its mesh and initial state
+are not stored in the repository; `run.sh` generates them with
+[Polaris](https://github.com/E3SM-Project/polaris) the first time it runs.
 
 ## 1. Get the repository
 
-The example inputs live in the repository, so clone it and instantiate the
-environment:
+Clone the repository and instantiate both the package environment and the
+examples environment (which adds CUDA, Enzyme, plotting and benchmarking):
 
 ```bash
-git clone https://https://github.com/SciDAC-ImPACTS/Moka.jl UnstructuredOceans.jl
+git clone https://github.com/SciDAC-ImPACTS/UnstructuredOceans.jl UnstructuredOceans.jl
 cd UnstructuredOceans.jl
 julia --project=. -e 'using Pkg; Pkg.instantiate()'
+julia --project=examples -e 'using Pkg; Pkg.instantiate()'
 ```
 
 ## 2. Run from the command line (the quick path)
 
+`run.sh` generates the 10 km inputs if they are missing (set
+`POLARIS_LOAD_SCRIPT` to your `load_polaris_*.sh` if `python` cannot import
+`polaris`), writes `examples/barotropic_gyre/10km/config.yml`, and runs the
+730-day spin-up:
+
+```bash
+bash examples/barotropic_gyre/run.sh        # CPU
+bash examples/barotropic_gyre/run.sh cuda   # NVIDIA GPU
+```
+
 Every forward simulation is fully specified by one YAML configuration file and
-launched through the driver `src/driver/mpas_ocean.jl`:
+launched through the driver `src/driver/mpas_ocean.jl`, which `run.sh` calls.
+Once the inputs exist you can run it directly:
 
 ```bash
 # CPU
-julia --project=. src/driver/mpas_ocean.jl examples/barotropic_gyre/10km/config.yml
+julia --project=examples src/driver/mpas_ocean.jl examples/barotropic_gyre/10km/config.yml
 # NVIDIA GPU (loads CUDA and runs on GPU())
-julia --project=. src/driver/mpas_ocean.jl examples/barotropic_gyre/10km/config.yml cuda
+julia --project=examples src/driver/mpas_ocean.jl examples/barotropic_gyre/10km/config.yml cuda
 ```
 
 The driver reads the config, builds the mesh and clock, integrates to the

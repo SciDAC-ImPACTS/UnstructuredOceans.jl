@@ -13,6 +13,9 @@
 # Usage:  bash convergence.sh [cuda]     (from any directory)
 #         sbatch convergence.sh [cuda]   (submit from this directory)
 #
+# Runs the driver in the examples environment; instantiate it once from the
+# repository root with  julia --project=examples -e 'using Pkg; Pkg.instantiate()'
+#
 # Meshes are generated with Polaris only when <res>/initial_state.nc is missing.
 # If `python` cannot import polaris, set POLARIS_LOAD_SCRIPT to your
 # load_polaris_*.sh. Set JULIA_NUM_THREADS for threaded CPU runs and
@@ -75,7 +78,7 @@ for dir in ${RESOLUTIONS:-200km 100km 50km 25km}; do
 
     start=$(date +%s.%N)
 
-    julia --color=yes --project="${gitdir}" -- "${execut}" config.yml ${backend} || exit 1
+    julia --color=yes --project="${gitdir}/examples" -- "${execut}" config.yml ${backend} || exit 1
 
     end=$(date +%s.%N)
     runtime=$(echo "$end - $start" | bc)
