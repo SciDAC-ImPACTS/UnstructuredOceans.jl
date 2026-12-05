@@ -35,7 +35,7 @@
 # Results are written to resolution_scaling_benchmark.csv, which
 # plot_resolution_scaling_benchmark.jl turns into figures (alongside the AD CSV).
 #
-# Run with:  julia --project=. examples/resolution_scaling_benchmark.jl
+# Run with:  julia --project=examples examples/resolution_scaling_benchmark.jl
 #
 # Environment overrides (all optional):
 #   RES_BENCH_PROBLEM=gyre        # or =igw (default: gyre)

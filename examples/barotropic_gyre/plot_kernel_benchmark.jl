@@ -17,7 +17,7 @@
 # Fonts are sized for print (a two-column paper figure): pass KBENCH_FONTSCALE to scale
 # every text element up or down uniformly (default 1.0).
 #
-# Run with:  julia examples/barotropic_gyre/plot_kernel_benchmark.jl
+# Run with:  julia --project=examples examples/barotropic_gyre/plot_kernel_benchmark.jl
 # Needs only CairoMakie + DelimitedFiles (not UnstructuredOceans) — run it in an environment that has
 # CairoMakie (e.g. the global env; add with Pkg.add("CairoMakie")).
 #

@@ -24,7 +24,7 @@
 # reference O(N) slope is drawn so you can read off how close each curve is to
 # linear scaling in N.
 #
-# Run with:  julia examples/plot_resolution_scaling_benchmark.jl
+# Run with:  julia --project=examples examples/plot_resolution_scaling_benchmark.jl
 # Needs only CairoMakie + DelimitedFiles (not UnstructuredOceans) — run it in an environment
 # that has CairoMakie (e.g. the global env; add with Pkg.add("CairoMakie")).
 
