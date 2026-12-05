@@ -50,6 +50,12 @@ end
         include_isolated("ocn/omega_layered/test_planar.jl")
     end
 
+    # Omega-compatible restart I/O: a restarted run is bitwise identical to the
+    # continuous one (multilayer split-explicit and single-layer RK4)
+    @testset "Omega restart" begin
+        include_isolated("ocn/omega_restart/test_restart.jl")
+    end
+
     if _has_gpu
         @testset "GPU Tests" begin
             include("ocn/test_GPU.jl")
