@@ -172,8 +172,10 @@ function is_ringing(alarm::AbstractAlarm)
     return alarm.ringing
 end
 
+# rings at or after the ring time, as Omega's Alarm::updateStatus (an output
+# interval shorter than, or not a multiple of, the time step still rings)
 function update_status!(alarm::AbstractAlarm, currentTime::DateTime)
-    alarm.ringTime == currentTime && (alarm.ringing = true)
+    alarm.ringTime <= currentTime && (alarm.ringing = true)
 end 
 
 function rename!(alarm::AbstractAlarm, newName::String)
