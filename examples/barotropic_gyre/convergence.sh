@@ -21,15 +21,14 @@
 # load_polaris_*.sh. Set JULIA_NUM_THREADS for threaded CPU runs and
 # RESOLUTIONS (e.g. "40km 20km") to restrict the sweep.
 
-# Under sbatch the script runs from a spooled copy, so locate the case
-# directory through the submit directory.
-if [[ -n "${SLURM_JOB_ID:-}" ]]; then
+# Locate the case directory from the script's own path. Under sbatch the
+# script runs from a spooled copy, so fall back to the submit directory.
+casedir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ ! -f "${casedir}/setup.py" && -n "${SLURM_SUBMIT_DIR:-}" ]]; then
     casedir="${SLURM_SUBMIT_DIR}"
-else
-    casedir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 if [[ ! -f "${casedir}/setup.py" ]]; then
-    echo "ERROR: ${casedir} is not the case directory; submit sbatch from the script's directory." >&2
+    echo "ERROR: cannot find the case directory (setup.py); with sbatch, submit from the script's directory." >&2
     exit 1
 fi
 gitdir="$(cd "${casedir}/../.." && pwd)"
