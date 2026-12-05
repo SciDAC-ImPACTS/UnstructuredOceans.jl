@@ -200,6 +200,10 @@ end
                           "SurfacePressure")
                     @test haskey(ds, v)
                 end
+                if case in ("single_layer", "layered_rk4")     # RungeKutta4's provisional state
+                    @test haskey(ds, "NormalVelocityProvisDefault")
+                    @test haskey(ds, "PseudoThicknessProvisDefault")
+                end
                 if case == "layered"
                     for v in ("NormalBarotropicVelocity", "NormalBaroclinicVelocity",
                               "BarotropicPressureAnomaly")

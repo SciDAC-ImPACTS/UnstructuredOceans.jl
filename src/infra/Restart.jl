@@ -17,7 +17,9 @@
 #   ocn/OceanState.cpp,    the "Restart" field group: NormalVelocity,
 #   ocn/Tracers.cpp,       PseudoThickness, every tracer, SurfacePressure and,
 #   ocn/VertCoord.cpp      for the split-explicit steppers, NormalBaroclinicVelocity,
-#                          NormalBarotropicVelocity and BarotropicPressureAnomaly
+#                          NormalBarotropicVelocity and BarotropicPressureAnomaly,
+#                          and for RungeKutta4 its provisional state
+#                          (NormalVelocityProvisDefault, PseudoThicknessProvisDefault)
 #   timeStepping/*         prepareFirstStep(ReadRestart): the auxiliary state is
 #                          recomputed from the restart state; the split-explicit
 #                          steppers keep the barotropic velocity and pressure
@@ -258,14 +260,16 @@ end
 # Writing
 # ---------------------------------------------------------------------------
 
+# the Omega TimeStepper name, lower case without separators
+function _omega_stepper(Config)
+    config_has(Config.namelist, "omega") || return ""
+    TI = get(Config.namelist.dict["omega"], "TimeIntegration", Dict())
+    return lowercase(replace(string(get(TI, "TimeStepper", "")), "-" => "", "_" => "", " " => ""))
+end
+
 # whether the configuration runs a split (barotropic/baroclinic) stepper and so
 # carries Omega's mode-split restart fields
-function _mode_split(Config)
-    config_has(Config.namelist, "omega") || return false
-    TI = get(Config.namelist.dict["omega"], "TimeIntegration", Dict())
-    k = lowercase(replace(string(get(TI, "TimeStepper", "")), "-" => "", "_" => "", " " => ""))
-    return k == "splitexplicitrk2"
-end
+_mode_split(Config) = _omega_stepper(Config) == "splitexplicitrk2"
 
 """
     restart_write(fname, Setup, Prog, t; layered=nothing, ifexists="replace")
@@ -293,6 +297,7 @@ function restart_write(fname::AbstractString, Setup, Prog; layered=nothing,
     names = tracer_names(Setup.config)
 
     NCDataset(fname, "c") do ds
+        ds.attrib["Conventions"] = "CF-1.8"
         ds.attrib["source"] = "UnstructuredOceans.jl"
         ds.attrib["SimulationTime"] = omega_time_string(time)
         defDim(ds, "time", Inf)
@@ -337,6 +342,15 @@ function restart_write(fname::AbstractString, Setup, Prog; layered=nothing,
                 "Barotropic velocity component normal to edge")
             def("BarotropicPressureAnomaly", bpa, ("NCells",), "Pa",
                 "Barotropic pressure anomaly")
+        end
+        if _omega_stepper(Setup.config) == "rungekutta4"
+            # RungeKutta4Stepper's provisional state (OceanState "ProvisDefault")
+            # is also in Omega's Restart group; it is scratch that the next
+            # stage overwrites, written here as the current state
+            def("NormalVelocityProvisDefault", u, ("NVertLayers", "NEdges"), "m s-1",
+                "Velocity component normal to edge")
+            def("PseudoThicknessProvisDefault", h, ("NVertLayers", "NCells"), "m",
+                "Pseudo-thickness of layer at cell center")
         end
         def("SshCell", ssh, ("NCells",), "m", "Sea surface height (UnstructuredOceans.jl)")
     end
