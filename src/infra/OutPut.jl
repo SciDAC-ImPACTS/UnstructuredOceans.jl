@@ -441,6 +441,7 @@ function io_initialize_omega(output_filename, Setup::ModelSetup, Mesh, Prog; lay
         io_define_layered!(ds, Setup, Mesh, contents; layered=layered)
         return ds
     end
+    "Eos" in contents && io_define_constant_eos!(ds, Setup, Mesh)
     # the Julia single-layer runs start with the initial state (see
     # `history_initial_record`: not when restarts are involved)
     initial_record && io_write_omega_record(ds, Prog, 0.0, omega_history_frame(ds, 0.0))
@@ -618,6 +619,45 @@ function io_define_layered!(ds, Setup, Mesh, contents; layered=nothing)
 end
 const _LAYERED_WRITERS = Dict{UInt, Any}()
 
+# The History "Eos" group of the single-layer runs, which Omega writes and from
+# which Polaris derives layerThickness (RhoSw * SpecVol * PseudoThickness).
+# Only for EosType constant, where it is known without an EOS evaluation
+# (Omega ConstantEos: SpecVol = 1/RhoSw, zero derivatives; N^2 is never
+# computed and keeps the fill value).
+function io_define_constant_eos!(ds, Setup, Mesh)
+    config_has(Setup.config.namelist, "omega") || return nothing
+    eos = lowercase(string(get(get(Setup.config.namelist.dict["omega"], "Eos", Dict()),
+                               "EosType", "teos10")))
+    eos == "constant" || return nothing
+    nV = Mesh.VertMesh.nVertLevels
+    nC = Mesh.HorzMesh.PrimaryCells.nCells
+    haskey(ds.dim, "NVertLayersP1") || defDim(ds, "NVertLayersP1", nV + 1)
+    fillv = 9.969209968386869e36                # Omega's fill value
+    sv = fill(1.0 / OmegaConstants.RhoSw, nV, nC)
+    zero2 = zeros(nV, nC)
+    fields = Any[]
+    for (name, dims, units, long, val) in (
+            ("SpecVol", ("NVertLayers", "NCells"), "m3 kg-1", "specific volume", sv),
+            ("SpecVolDisplaced", ("NVertLayers", "NCells"), "m3 kg-1",
+             "specific volume displaced adiabatically to the layer below", sv),
+            ("SpecVolDCt", ("NVertLayers", "NCells"), "m3 kg-1 K-1",
+             "derivative of specific volume with respect to conservative temperature", zero2),
+            ("SpecVolDSa", ("NVertLayers", "NCells"), "m3 kg-1",
+             "derivative of specific volume with respect to absolute salinity (per g kg-1)", zero2),
+            ("SpecVolDP", ("NVertLayers", "NCells"), "m3 kg-1 Pa-1",
+             "derivative of specific volume with respect to pressure", zero2),
+            ("BruntVaisalaFreqSq", ("NVertLayersP1", "NCells"), "s-2",
+             "squared Brunt-Vaisala frequency", fill(fillv, nV + 1, nC)),
+            ("DepthMeanSpecificVolume", ("NCells",), "m3 kg-1", "depth-mean specific volume",
+             fill(1.0 / OmegaConstants.RhoSw, nC)))
+        haskey(ds, name) || defVar(ds, name, Float64, (dims..., "time"); fillvalue=fillv,
+                                   attrib = ["units" => units, "long_name" => long])
+        push!(fields, (name, _ -> val))
+    end
+    _LAYERED_WRITERS[objectid(ds)] = fields
+    return nothing
+end
+
 function io_write_omega_record(ds::NCDataset, Prog, t::Float64, frame::Int; layered=nothing)
     ds["time"][frame] = t
     ds["NormalVelocity"][:, :, frame]  = Prog.normalVelocity[end]
@@ -629,7 +669,7 @@ function io_write_omega_record(ds::NCDataset, Prog, t::Float64, frame::Int; laye
             ds[name][:, :, frame] = tr[l, :, :]
         end
     end
-    if layered !== nothing
+    if layered !== nothing || haskey(_LAYERED_WRITERS, objectid(ds))
         for (name, getter) in get(_LAYERED_WRITERS, objectid(ds), ())
             v = Array(getter(layered))
             if ndims(v) == 1
@@ -687,6 +727,8 @@ function history_maybe_write!(h::ExtraHistory, Setup, Prog; layered=nothing)
     # returns before resetting its alarm
     h.window === nothing || (h.window[1] <= now < h.window[2]) || return nothing
     restart_alarm_reset!(h.alarm, now)
+    occursin('$', h.filename) &&
+        error("IOStreams.$(h.name): Filename templates (\"$(h.filename)\") are not supported yet")
     if h.ds === nothing
         Mesh = Adapt.adapt_structure(KA.CPU(), Setup.mesh)
         h.ds = io_initialize_omega(h.filename, Setup, Mesh, Prog; layered=layered,

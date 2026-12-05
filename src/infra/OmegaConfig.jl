@@ -174,7 +174,9 @@ end
 The Omega write streams other than `History` and `RestartWrite` that write on
 a period (`FreqUnits` a time unit): name, filename, period, the optional
 `UseStartEnd` window, contents and `IfExists`. Streams that never write
-(`FreqUnits: Never`, e.g. Default.yml's Highfreq) are left out.
+(`FreqUnits: Never`, e.g. Default.yml's Highfreq) are left out. Streams whose
+alarm never rings inside their window during a run (e.g. Polaris' Highfreq,
+June-July) write nothing, as in Omega.
 """
 function omega_extra_outputs(IO::AbstractDict)
     out = Dict{Any,Any}[]
@@ -188,9 +190,9 @@ function omega_extra_outputs(IO::AbstractDict)
         period = _omega_period(get(st, "Freq", 1), units)
         period === nothing &&
             error("IOStreams.$name: FreqUnits \"$units\" is not supported for a history stream")
+        # (a Filename template is an error only if the stream writes; see
+        # `history_maybe_write!`)
         fname = string(get(st, "Filename", "$name.nc"))
-        occursin('$', fname) &&
-            error("IOStreams.$name: Filename templates (\"$fname\") are not supported yet")
         d = Dict{Any,Any}("name" => name, "filename" => fname, "interval" => period,
                           "contents" => get(st, "Contents", Any[]),
                           "if_exists" => lowercase(string(get(st, "IfExists", "fail"))))

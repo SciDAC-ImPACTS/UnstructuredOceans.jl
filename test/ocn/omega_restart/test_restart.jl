@@ -185,6 +185,12 @@ end
                     # one record each, at the end of the run (no initial record)
                     @test a.dim["time"] == 1
                     @test b.dim["time"] == 1
+                    if case == "single_layer"
+                        # the History Eos group of a constant EOS, from which
+                        # Polaris derives layerThickness
+                        @test all(Array(a["SpecVol"].var) .== 1.0 / 1026.0)
+                        @test all(Array(a["SpecVolDCt"].var) .== 0.0)
+                    end
                 end
             end
             d, n = compare_files(out_full, out_rest)
@@ -251,12 +257,27 @@ end
       - GeomZMid
       - Tracers
       - Eos
+    HighfreqTemplate:
+      UsePointerFile: false
+      Filename: ocn.hifreq.\$Y-\$M.nc
+      Mode: write
+      IfExists: append
+      Precision: single
+      Freq: 10
+      FreqUnits: days
+      UseStartEnd: true
+      StartTime: 0001-06-01_00:00:00
+      EndTime: 0001-07-31_00:00:00
+      Contents:
+      - Tracers
 """
     y = restart_yaml(yml0; start="0001-01-01_00:00:00", duration="0000_01:00:00",
                      hist_s=dt, continue_run=false)
     y = replace(y, "    History:\n" => before * "    History:\n"; count=1)
     out_full = run_in(full, y)
     @test isfile(joinpath(full, "output_before_restart.nc"))
+    # a templated stream whose window is not reached writes nothing (Polaris' Highfreq)
+    @test !any(startswith("ocn.hifreq"), readdir(full))
     cp(joinpath(full, "output_before_restart.nc"), joinpath(rest, "output.nc"))
     y = restart_yaml(yml0; start="0001-01-01_00:00:00", duration="0000_00:30:00",
                      hist_s=dt, continue_run=true)

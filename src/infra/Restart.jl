@@ -296,7 +296,9 @@ function restart_write(fname::AbstractString, Setup, Prog; layered=nothing,
     tr = Array(Prog.tracers[end])
     names = tracer_names(Setup.config)
 
-    NCDataset(fname, "c") do ds
+    # CDF-5, the format Omega writes its restarts in (PIO with PnetCDF), so that
+    # Omega reads them with its default IO type
+    NCDataset(fname, "c"; format=:netcdf5_64bit_data) do ds
         ds.attrib["Conventions"] = "CF-1.8"
         ds.attrib["source"] = "UnstructuredOceans.jl"
         ds.attrib["SimulationTime"] = omega_time_string(time)
