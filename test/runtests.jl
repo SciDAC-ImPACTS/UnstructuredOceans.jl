@@ -24,6 +24,7 @@ include_isolated(file) =
         include("ocn/test_Operators.jl")
         include_isolated("ocn/test_Del4.jl")
         include_isolated("ocn/test_SplitExplicit.jl")
+        include_isolated("ocn/test_Tracers.jl")
     end
 
     if _has_gpu
@@ -36,6 +37,7 @@ include_isolated(file) =
             include("enzyme/test_Enzyme_viscosity.jl")
             include_isolated("enzyme/test_Enzyme_omega_terms.jl")
             include_isolated("enzyme/test_Enzyme_split_explicit.jl")
+            include_isolated("enzyme/test_Enzyme_tracers.jl")
         end
     end
 end
