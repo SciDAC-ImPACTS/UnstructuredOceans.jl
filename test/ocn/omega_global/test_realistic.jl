@@ -2,6 +2,7 @@
 # committed 16-cell, 100-layer Polaris ocean/column inputs:
 #   - a vertical coordinate file without MinLayerCell (the QU240 input): the top
 #     layer is used, as Omega's VertCoord::setStreamArrays does;
+#   - the run loop's divergence check, on the active layers only;
 #   - Omega's GlobalStats analysis group (infra/GlobalStats.jl): the
 #     <Filename>_<period>Instants file at every snapshot period, with Omega's
 #     mass-weighted spatial statistics, and errors on what is not ported.
@@ -131,5 +132,33 @@ const GS_ON = s -> replace(s,
             Setup, _, _, _ = ocn_init("omega.yml")
             @test_throws ErrorException UOR.extra_histories(Setup)
         end
+    end
+end
+
+# the run loop's divergence check (every print_interval steps) looks at the
+# active layers only: with partial columns (QU240 MaxLayerCell 2-60) the
+# layers below the sea floor have zero thickness. On the Polaris
+# barotropic_channel inputs (2- and 3-layer columns).
+@testset "Divergence check on partial columns" begin
+    src = joinpath(@__DIR__, "..", "omega_layered", "barotropic_channel")
+    dir = mktempdir()
+    for f in readdir(src)
+        cp(joinpath(src, f), joinpath(dir, f))
+    end
+    cd(dir) do
+        Setup, Diag, Tend, Prog = ocn_init("omega.yml")
+        L = ocn_physics(Setup.config, Setup.mesh).layered
+        h = Prog.layerThickness[end]
+        @test any(==(0.0), h)                                 # inactive layers
+        @test minimum(Array(L.a.maxLC)) < size(h, 1)
+        diverged, _, _ = UOR._check_diverged(Prog, 500, "t"; layered=L)
+        @test !diverged
+        diverged, _, _ = UOR._check_diverged(Prog, 500, "t")  # all layers: a false alarm
+        @test diverged
+        # a collapsed active layer is still caught
+        c = findfirst(>(0), Array(L.a.maxLC)); k = Array(L.a.maxLC)[c]
+        h[k, c] = 0.0
+        diverged, _, _ = UOR._check_diverged(Prog, 500, "t"; layered=L)
+        @test diverged
     end
 end
