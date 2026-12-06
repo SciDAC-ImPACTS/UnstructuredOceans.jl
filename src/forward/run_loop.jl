@@ -69,7 +69,7 @@ Keyword arguments:
 Returns `nothing`; `Prog` holds the final state on return.
 """
 function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simulationAlarm, outputAlarm;
-                      print_interval=500, output_ds=nothing)
+                      print_interval=500, output_ds=nothing, physics=(;), simTime=nothing)
     Mesh = Setup.mesh
 
     total_ms    = Dates.value(Millisecond(simulationAlarm.ringTime - clock.startTime))
@@ -91,7 +91,7 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
 
     while !is_ringing(simulationAlarm)
         advance!(clock)
-        ocn_timestep(timestep, Prog, Diag, Tend, Mesh, integrator)
+        ocn_timestep(timestep, Prog, Diag, Tend, Mesh, integrator; physics..., simTime=simTime)
         step += 1
 
         if step % print_interval == 0
@@ -181,7 +181,8 @@ function ocn_run_loop_fwd!(viscDel2, timestep, Prog, Diag, Tend, Mesh, integrato
 end
 
 """
-    OceanModel{TS<:timeStepper}(Prog, Diag, Tend, Mesh, dt; viscDel2=nothing)
+    OceanModel{TS<:timeStepper}(Prog, Diag, Tend, Mesh, dt;
+                                viscDel2=nothing, simTime=nothing, physics=(;))
 
 All state advanced by the forward model, bundled into a single mutable struct so
 it can be checkpointed by [Checkpointing.jl](https://github.com/Argonne-National-Laboratory/Checkpointing.jl).
@@ -189,27 +190,41 @@ it can be checkpointed by [Checkpointing.jl](https://github.com/Argonne-National
 The time integrator is carried as the type parameter `TS` (e.g.
 `OceanModel(RungeKutta4, Prog, Diag, Tend, Mesh, dt)`) so [`ocn_step!`](@ref) can
 dispatch on it without storing a runtime field. `dt` is the step size as a
-length-1 device array. `viscDel2` is an optional Laplacian viscosity (a length-1
-device array) passed to every step; `nothing` (the default) uses the mesh value
-`Mesh.HorzMesh.Edges.momentumDel2`. Giving the model and its shadow distinct
-`viscDel2` arrays makes [`ocn_run_loop_checkpointed!`](@ref) accumulate
-``\\partial J/\\partial \\nu_2`` into the shadow's array. Used as the evolving unit of
-state in the checkpointed reverse-mode adjoint; see
+length-1 device array. Keywords:
+- `viscDel2`: an optional Laplacian viscosity (a length-1 device array) passed to
+  every step; `nothing` (the default) uses the mesh value
+  `Mesh.HorzMesh.Edges.momentumDel2`. Giving the model and its shadow distinct
+  `viscDel2` arrays makes [`ocn_run_loop_checkpointed!`](@ref) accumulate
+  ``\\partial J/\\partial \\nu_2`` into the shadow's array.
+- `simTime`: a length-1 device array with the simulation time, needed by
+  time-dependent forcing (e.g. the manufactured solution); it is part of the
+  checkpointed state so recomputed steps see the right forcing time.
+- `physics`: the NamedTuple from [`ocn_physics`](@ref) (default: the historical
+  MPAS physics). It holds compile-time choices only; the viscosity is the
+  `viscDel2` field, never a `physics` entry.
+
+Used as the evolving unit of state in the checkpointed reverse-mode adjoint; see
 [`ocn_run_loop_checkpointed!`](@ref).
 """
-mutable struct OceanModel{TS<:timeStepper, P, D, T, M, V, VD}
+mutable struct OceanModel{TS<:timeStepper, P, D, T, M, V, VD, ST, PH}
     Prog::P
     Diag::D
     Tend::T
     Mesh::M
     dt::V
     viscDel2::VD    # length-1 device array, or `nothing` for the mesh viscosity
+    simTime::ST     # length-1 device array (checkpointed state) or `nothing`
+    physics::PH     # keyword physics from `ocn_physics` (compile-time choices)
 end
 
 function OceanModel(::Type{TS}, Prog, Diag, Tend, Mesh, dt;
-                    viscDel2=nothing) where {TS<:timeStepper}
+                    viscDel2=nothing, simTime=nothing,
+                    physics=(;)) where {TS<:timeStepper}
+    haskey(physics, :viscDel2) && throw(ArgumentError(
+        "pass the viscosity as OceanModel(...; viscDel2=ν), not inside `physics`"))
     OceanModel{TS, typeof(Prog), typeof(Diag), typeof(Tend), typeof(Mesh), typeof(dt),
-               typeof(viscDel2)}(Prog, Diag, Tend, Mesh, dt, viscDel2)
+               typeof(viscDel2), typeof(simTime), typeof(physics)}(
+        Prog, Diag, Tend, Mesh, dt, viscDel2, simTime, physics)
 end
 
 """
@@ -222,7 +237,7 @@ the unit the checkpointed adjoint differentiates one step at a time; returns
 """
 function ocn_step!(model::OceanModel{TS}) where {TS<:timeStepper}
     ocn_timestep(model.dt, model.Prog, model.Diag, model.Tend, model.Mesh, TS;
-                 viscDel2=model.viscDel2)
+                 model.physics..., viscDel2=model.viscDel2, simTime=model.simTime)
     return nothing
 end
 

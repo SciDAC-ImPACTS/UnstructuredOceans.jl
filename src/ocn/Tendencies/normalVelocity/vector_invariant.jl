@@ -20,12 +20,71 @@ The reconstructions (KE on cells, thickness and PV on vertices) are stored in
 """
 abstract type vectorInvariant <: Coriolis end
 
+"""
+Vector-invariant momentum advection with the Coriolis term split out, as Omega's
+split/unsplit RK2 steppers use it (`CoriolisTendMode::Separate`): the PV flux uses
+relative vorticity only, ``q = \\zeta/h_v``, and the planetary part is the linear
+TRiSK term ``\\sum_{e'} w_{e,e'} f_{e'} u_{e'}`` (Omega
+`CoriolisAccelerationOnEdge`, identical to `linearCoriolis`).
+"""
+abstract type vectorInvariantSplit <: Coriolis end
+
+"""
+The relative-vorticity part of [`vectorInvariantSplit`](@ref) alone (PV flux with
+``q = \\zeta/h_v`` plus the KE gradient, no planetary term). This is Omega's
+velocity tendency under `CoriolisTendMode::Separate`, to which the split-explicit
+stepper adds the linear Coriolis term of the iterated baroclinic velocity
+(`doBaroclinicCoriolisIteration`).
+"""
+abstract type vectorInvariantRelative <: Coriolis end
+
+function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
+                                                     Prog::PrognosticVars,
+                                                     Diag::DiagnosticVars,
+                                                     Mesh::Mesh,
+                                                     ::Type{vectorInvariantRelative};
+                                                     nthreads=DEFAULT_NTHREADS)
+    _vector_invariant!(Tend, Prog, Diag, Mesh, Val(false); nthreads=nthreads)
+end
+
+"""
+    split_base_coriolis(coriolis) -> Coriolis type
+
+The momentum scheme with its linear Coriolis term ``\\sum w f u`` removed, for the
+split-explicit stepper (Omega `Tendencies::setModeSplit(CoriolisTendMode::Separate)`).
+The full-PV `vectorInvariant` form cannot be separated and is rejected.
+"""
+split_base_coriolis(::Type{vectorInvariantSplit})    = vectorInvariantRelative
+split_base_coriolis(::Type{vectorInvariantRelative}) = vectorInvariantRelative
+split_base_coriolis(::Type{linearCoriolis})          = noCoriolis
+split_base_coriolis(::Type{noCoriolis})              = noCoriolis
+split_base_coriolis(::Type{C}) where {C} = throw(ArgumentError(
+    "momentum scheme $C cannot be split from the Coriolis term; use " *
+    "vectorInvariantSplit or linearCoriolis with SplitExplicitRK2"))
+
+function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
+                                                     Prog::PrognosticVars,
+                                                     Diag::DiagnosticVars,
+                                                     Mesh::Mesh,
+                                                     ::Type{vectorInvariantSplit};
+                                                     nthreads=DEFAULT_NTHREADS)
+    _vector_invariant!(Tend, Prog, Diag, Mesh, Val(false); nthreads=nthreads)
+    horizontal_advection_and_coriolis_tendency!(Tend, Prog, Diag, Mesh, linearCoriolis;
+                                                nthreads=nthreads)
+end
+
 function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
                                                      Prog::PrognosticVars,
                                                      Diag::DiagnosticVars,
                                                      Mesh::Mesh,
                                                      ::Type{vectorInvariant};
                                                      nthreads=DEFAULT_NTHREADS)
+    _vector_invariant!(Tend, Prog, Diag, Mesh, Val(true); nthreads=nthreads)
+end
+
+# PV flux + KE gradient; `Val(true)` puts planetary vorticity in the PV.
+function _vector_invariant!(Tend, Prog, Diag, Mesh, ::Val{withF};
+                            nthreads=DEFAULT_NTHREADS) where {withF}
     backend = KA.get_backend(Tend.tendNormalVelocity)
 
     @unpack HorzMesh, VertMesh = Mesh
@@ -56,13 +115,13 @@ function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
 
     pv! = potential_vorticity_vertex!(backend, nthreads)
     pv!(potentialVorticityVertex, relativeVorticity, layerThicknessVertex, fᵛ,
-        nVertices, ndrange=(nVertices, nVertLevels))
+        nVertices, Val(withF), ndrange=(nVertices, nVertLevels))
 
     # 2. PV-flux Coriolis/advection ------------------------------------------
     pvflux! = pv_flux_tendency_kernel!(backend, nthreads)
     pvflux!(tendNormalVelocity, thicknessFlux, potentialVorticityVertex,
             nEdgesOnEdge, edgesOnEdge, weightsOnEdge, verticesOnEdge,
-            maxLevelEdge.Top, ndrange=nEdges)
+            boundaryEdge, maxLevelEdge.Top, ndrange=nEdges)
 
     # 3. Kinetic-energy gradient ---------------------------------------------
     keg! = kinetic_energy_gradient_kernel!(backend, nthreads)
@@ -72,9 +131,10 @@ function horizontal_advection_and_coriolis_tendency!(Tend::TendencyVars,
     @pack! Tend = tendNormalVelocity
 end
 
-# Kinetic energy on cells: K_i = (1/A_i) Σ_{e∈EC(i)} (1/8) · dc_e · dv_e · u_e².
-# The per-edge area ¼·dc·dv sums to the cell area (Σ ¼ dc dv / A = 1), so the ⅛
-# coefficient makes K = ½|u|² for a uniform velocity field (the MPAS convention).
+# Kinetic energy on cells: K_i = (1/A_i) Σ_{e∈EC(i)} (1/4) · dc_e · dv_e · u_e².
+# The per-edge area ¼·dc·dv sums to the cell area (Σ ¼ dc dv / A = 1) and, for a
+# uniform flow U, the edge-normal components u_e = U cos α_e have mean square ½U²,
+# so K = ½|U|² (MPAS-Ocean and Omega KineticAuxVars use the same ¼ coefficient).
 @kernel function kinetic_energy_cell!(kineticEnergyCell,
                                       @Const(normalVelocity),
                                       @Const(nEdgesOnCell),
@@ -90,7 +150,8 @@ end
         @inbounds for i in 1:nEdgesOnCell[iCell]
             iEdge = edgesOnCell[i, iCell]
             u = normalVelocity[k, iEdge]
-            acc += 0.125 * dcEdge[iEdge] * dvEdge[iEdge] * u * u
+            # K = (1/A) Σ ½(dc·dv) · ½u²  (MPAS-Ocean / Omega KineticAuxVars)
+            acc += 0.25 * dcEdge[iEdge] * dvEdge[iEdge] * u * u
         end
         @inbounds kineticEnergyCell[k, iCell] = acc * invArea
     end
@@ -125,13 +186,14 @@ end
                                              @Const(relativeVorticity),
                                              @Const(layerThicknessVertex),
                                              @Const(fᵛ),
-                                             arrayLength)
+                                             arrayLength,
+                                             ::Val{withF}) where {withF}
     iVertex, k = @index(Global, NTuple)
     if iVertex < arrayLength + 1
         @inbounds hv = layerThicknessVertex[k, iVertex]
         if hv > 0.0
             @inbounds potentialVorticityVertex[k, iVertex] =
-                (fᵛ[iVertex] + relativeVorticity[k, iVertex]) / hv
+                ((withF ? fᵛ[iVertex] : 0.0) + relativeVorticity[k, iVertex]) / hv
         else
             @inbounds potentialVorticityVertex[k, iVertex] = 0.0
         end
@@ -142,6 +204,9 @@ end
 # with F the thickness flux and q̄ = ½(q_e + q_{e'}) the edge-averaged PV, each
 # edge PV being ½ of its two vertices. Generalizes coriolis_force_tendency_kernel!
 # (which is the h→const, ζ→0 special case Σ w f u).
+# Wall edges get no tendency (no-normal-flow), as in coriolis_force_tendency_kernel!
+# and Omega, where PotentialVortHAdvOnEdge covers only layers active on both sides
+# of the edge (an empty range on walls) and multiplies by EdgeMask (0 on walls).
 @kernel function pv_flux_tendency_kernel!(tendency,
                                           @Const(thicknessFlux),
                                           @Const(potentialVorticityVertex),
@@ -149,10 +214,11 @@ end
                                           @Const(edgesOnEdge),
                                           @Const(weightsOnEdge),
                                           @Const(verticesOnEdge),
+                                          @Const(boundaryEdge),
                                           @Const(maxLevelEdgeTop))
     iEdge = @index(Global, Linear)
 
-    @inbounds nLevels = maxLevelEdgeTop[iEdge]
+    @inbounds nLevels = boundaryEdge[iEdge] == 1 ? 0 : maxLevelEdgeTop[iEdge]
     @inbounds v1 = verticesOnEdge[1, iEdge]
     @inbounds v2 = verticesOnEdge[2, iEdge]
 

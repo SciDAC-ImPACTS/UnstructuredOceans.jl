@@ -1,10 +1,14 @@
 module NormalVelocity
 
-export compute_normal_velocity_tendency!
+export compute_normal_velocity_tendency!, WindForcing, ManufacturedSolutionForcing,
+       linearCoriolis, vectorInvariant, vectorInvariantSplit, Del2, Del4,
+       noCoriolis, vectorInvariantRelative, split_base_coriolis,
+       sshGradient, noPressureGradient
 
 using UnPack
 using KernelAbstractions
 using UnstructuredOceans: TendencyVars, PrognosticVars, DiagnosticVars, Mesh, ZeroOutVector!,
+            DivergenceOnCell!, CurlOnVertex!,
             DEFAULT_NTHREADS
 
 # include tendency methods
@@ -13,6 +17,7 @@ include("horizontal_advection_and_coriolis.jl")
 include("vector_invariant.jl")
 include("horizontal_momentum_mixing.jl")
 include("wind_forcing.jl")
+include("manufactured_solution.jl")
 
 """
     compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh;
@@ -27,7 +32,9 @@ lateral mixing + forcing. `coriolis` selects the momentum-advection scheme as a
 `(WindForcing,)`); each is dispatched to a `forcing_tendency!` method, so adding a
 forcing is a new type + method, not an edit here. `viscDel2` is the Laplacian
 viscosity as a length-1 device array; `nothing` (the default) means the mesh value
-`Mesh.HorzMesh.Edges.momentumDel2`.
+`Mesh.HorzMesh.Edges.momentumDel2`. `pressureGradient` selects the
+pressure-gradient term (`sshGradient`, or `noPressureGradient` for the
+split-explicit baroclinic tendency).
 """
 function compute_normal_velocity_tendency!(Tend::TendencyVars,
                                         Prog::PrognosticVars,
@@ -36,6 +43,9 @@ function compute_normal_velocity_tendency!(Tend::TendencyVars,
                                         coriolis::Type{<:Coriolis}=linearCoriolis,
                                         forcings::Tuple=(WindForcing,),
                                         viscDel2=nothing,
+                                        stageTime=nothing,
+                                        mixing::Tuple=(Del2,),
+                                        pressureGradient::Type{<:PressureGradient}=sshGradient,
                                         nthreads=DEFAULT_NTHREADS)
     backend = KernelAbstractions.get_backend(Tend.tendNormalVelocity)
     nEdges = Mesh.HorzMesh.Edges.nEdges
@@ -44,18 +54,21 @@ function compute_normal_velocity_tendency!(Tend::TendencyVars,
     kernel!(Tend.tendNormalVelocity, nEdges, ndrange=(nEdges, nVertLevels))
 
     pressure_gradient_tendency!(
-        Tend, Prog, Diag, Mesh, sshGradient; nthreads=nthreads)
+        Tend, Prog, Diag, Mesh, pressureGradient; nthreads=nthreads)
 
     horizontal_advection_and_coriolis_tendency!(
         Tend, Prog, Diag, Mesh, coriolis; nthreads=nthreads)
 
-    horizontal_momentum_mixing_tendency!(
-        Tend, Prog, Diag, Mesh, Del2; viscDel2=viscDel2, nthreads=nthreads)
+    # lateral mixing terms (compile-time tuple: Del2 and/or Del4)
+    for term in mixing
+        horizontal_momentum_mixing_tendency!(
+            Tend, Prog, Diag, Mesh, term; viscDel2=viscDel2, nthreads=nthreads)
+    end
 
     # Apply each configured forcing (dispatched by type). The tuple is a
     # compile-time constant, so this is AD-safe and unrolls with no runtime cost.
     for forcing in forcings
-        forcing_tendency!(Tend, Diag, Mesh, forcing; nthreads=nthreads)
+        forcing_tendency!(Tend, Diag, Mesh, forcing; stageTime=stageTime, nthreads=nthreads)
     end
 
 end

@@ -95,3 +95,85 @@ end
         end
     end
 end
+
+"""
+Biharmonic (del4) momentum viscosity, ported from Omega (`VelocityDel2AuxVars`
++ `VelocityHyperDiffOnEdge`). The vector Laplacian of velocity is formed on edges,
+```math
+L_e = m_e\\,\\frac{D_{c_2}-D_{c_1}}{d_{c,e}} - \\frac{\\zeta_{v_2}-\\zeta_{v_1}}{\\max(d_{v,e}, d_{c,e}/4)},
+```
+(``m_e`` = 0 on boundary edges), then its divergence ``D^{(2)}`` and curl
+``\\zeta^{(2)}``, and
+```math
+\\partial_t u_e \\mathrel{-}= \\nu_4\\left[\\gamma\\frac{D^{(2)}_{c_2}-D^{(2)}_{c_1}}{d_{c,e}}
+  - \\frac{\\zeta^{(2)}_{v_2}-\\zeta^{(2)}_{v_1}}{d_{v,e}}\\right]
+```
+on interior edges, with ``\\gamma`` = `DivFactor`. ``\\nu_4`` and ``\\gamma`` come
+from `Edges.momentumDel4` (a device array, so no host scalar reaches the kernel).
+"""
+function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
+                                              Prog::PrognosticVars,
+                                              Diag::DiagnosticVars,
+                                              Mesh::Mesh,
+                                              ::Type{Del4};
+                                              nthreads=DEFAULT_NTHREADS, kwargs...)
+    backend = KA.get_backend(Tend.tendNormalVelocity)
+    @unpack Edges = Mesh.HorzMesh
+    @unpack nEdges, dcEdge, dvEdge, cellsOnEdge, verticesOnEdge, boundaryEdge = Edges
+    nVertLevels = Mesh.VertMesh.nVertLevels
+    @unpack velocityDivCell, relativeVorticity, del2Edge, del2DivCell, del2RelVortVertex = Diag
+
+    lap! = velocity_del2_edge_kernel!(backend, nthreads)
+    lap!(del2Edge, velocityDivCell, relativeVorticity, cellsOnEdge, verticesOnEdge,
+         dcEdge, dvEdge, boundaryEdge, nEdges, ndrange=(nEdges, nVertLevels))
+
+    divScratch = similar(del2Edge)
+    DivergenceOnCell!(del2DivCell, del2Edge, divScratch, Mesh; nthreads=nthreads)
+    CurlOnVertex!(del2RelVortVertex, del2Edge, Mesh; nthreads=nthreads)
+
+    tend! = del4_tendency_kernel!(backend, nthreads)
+    tend!(Tend.tendNormalVelocity, del2DivCell, del2RelVortVertex, cellsOnEdge,
+          verticesOnEdge, dcEdge, dvEdge, Edges.momentumDel4, boundaryEdge, nEdges,
+          ndrange=(nEdges, nVertLevels))
+    return nothing
+end
+
+@kernel function velocity_del2_edge_kernel!(del2Edge, @Const(div), @Const(relVort),
+                                            @Const(cellsOnEdge), @Const(verticesOnEdge),
+                                            @Const(dcEdge), @Const(dvEdge),
+                                            @Const(boundaryEdge), arrayLength)
+    iEdge, k = @index(Global, NTuple)
+    if iEdge < arrayLength + 1
+        @inbounds begin
+            v1 = verticesOnEdge[1, iEdge]
+            v2 = verticesOnEdge[2, iEdge]
+            invDv = 1.0 / max(dvEdge[iEdge], 0.25 * dcEdge[iEdge])
+            curlVort = -(relVort[k, v2] - relVort[k, v1]) * invDv
+            gradDiv = 0.0
+            if boundaryEdge[iEdge] != 1
+                c1 = cellsOnEdge[1, iEdge]
+                c2 = cellsOnEdge[2, iEdge]
+                gradDiv = (div[k, c2] - div[k, c1]) / dcEdge[iEdge]
+            end
+            del2Edge[k, iEdge] = gradDiv + curlVort
+        end
+    end
+end
+
+@kernel function del4_tendency_kernel!(tendency, @Const(del2Div), @Const(del2Vort),
+                                       @Const(cellsOnEdge), @Const(verticesOnEdge),
+                                       @Const(dcEdge), @Const(dvEdge), @Const(del4),
+                                       @Const(boundaryEdge), arrayLength)
+    iEdge, k = @index(Global, NTuple)
+    if iEdge < arrayLength + 1
+        if boundaryEdge[iEdge] != 1
+            @inbounds begin
+                c1 = cellsOnEdge[1, iEdge];    c2 = cellsOnEdge[2, iEdge]
+                v1 = verticesOnEdge[1, iEdge]; v2 = verticesOnEdge[2, iEdge]
+                del2U = del4[2] * (del2Div[k, c2] - del2Div[k, c1]) / dcEdge[iEdge] -
+                        (del2Vort[k, v2] - del2Vort[k, v1]) / dvEdge[iEdge]
+                tendency[k, iEdge] -= del4[1] * del2U
+            end
+        end
+    end
+end
