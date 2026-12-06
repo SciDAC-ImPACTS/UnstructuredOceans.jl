@@ -83,6 +83,7 @@ end
             include_isolated("enzyme/test_Enzyme_omega_planar.jl")
             include_isolated("enzyme/test_Enzyme_omega_column.jl")
             include_isolated("enzyme/test_Enzyme_omega_m5.jl")
+            include_isolated("enzyme/test_Enzyme_omega_realistic.jl")
         end
     end
 end
