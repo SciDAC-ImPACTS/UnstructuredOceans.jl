@@ -32,7 +32,7 @@ that are not ported are pushed onto `unsupported`. `opts` (compile-time) is
 merged into the [`OmegaLayered`](@ref) options, `params` (numbers that become
 device arrays) is passed to its constructor.
 """
-function layered_column_physics(O, T, names, nT, vmix, unsupported)
+function layered_column_physics(O, T, names, nT, vmix, unsupported; hist_contents=String[])
     on(key, d=T; default=false) = Bool(get(d, key, default))
     check(cond, what) = cond && push!(unsupported, what)
     velVMix, trVMix = vmix
@@ -67,6 +67,12 @@ function layered_column_physics(O, T, names, nT, vmix, unsupported)
             IceFracThreshMinOSBL=_cfg_float(get(KP, "IceFractionThresholdForMinimumOSBL", 0.15)),
             MinOSBLUnderSeaIce=_cfg_float(get(KP, "MinimumOSBLUnderSeaIce", 5.0)))
 
+    # submesoscale eddies (mixed-layer eddy) parameterization
+    SM = get(O, "Submeso", Dict())
+    submeso = on("Enable", SM)
+    sm = (Tau=_cfg_float(get(SM, "Tau", 172800.0)), Ce=_cfg_float(get(SM, "Ce", 0.08)),
+          LfMin=_cfg_float(get(SM, "LfMin", 1.0e3)), DsMax=_cfg_float(get(SM, "DsMax", 100.0e3)))
+
     opts = (sfcThick=sfcThick, sfcTracer=sfcTracer, penSW=penSW,
             # Forcing::readConfigOptions: TracerForcingFieldsEnabled
             trForcing=sfcThick || sfcTracer || penSW,
@@ -74,8 +80,13 @@ function layered_column_physics(O, T, names, nT, vmix, unsupported)
             kppMatch=match == "MatchBoth", kppLangmuir=langmuir,
             kppSmooth=on("UseOSBLSmoothing", KP; default=true),
             kppEnhanced=on("UseEnhancedDiffusion", KP; default=true),
-            kppFullRi=on("DebugDiagnostics", KP))
-    return opts, (sw=sw, kpp=kppP)
+            kppFullRi=on("DebugDiagnostics", KP),
+            # the mixed-layer depth (MixedLayerAuxVars) is computed for the
+            # submeso parameterization or when the History stream writes it
+            submeso=submeso, mld=submeso || ("DenMixLayerDepth" in hist_contents),
+            # VertAdv's VerticalPseudoVelocity (no ALE term) for the output streams
+            vpv="VerticalPseudoVelocity" in hist_contents)
+    return opts, (sw=sw, kpp=kppP, submeso=sm)
 end
 
 # ---------------------------------------------------------------------------
@@ -123,6 +134,18 @@ function layered_column_arrays(Config, Mesh, o, params, nTracers, backend)
                                BlueFraction=0.21) : params.sw
     col = (sflux=dev(sflux), sfcTrFlux=z(max(nTracers, 1), nC), kRed=dev(kRed), kBlue=dev(kBlue),
            swParams=dev([sw.NearIrFraction, sw.NearIrCoeff, sw.RedFraction, sw.BlueFraction]))
+    if get(o, :mld, false)
+        refP = fill(OmegaSubmeso.ReferencePressureVal, N, nC)
+        col = merge(col, (mlIdx=dev(zeros(Int32, nC)), mlDepth=z(nC), svDispML=z(N, nC),
+                          refPML=dev(refP)))
+    end
+    get(o, :vpv, false) && (col = merge(col, (vpv=z(N + 1, nC),)))
+    if get(o, :submeso, false)
+        sm = params.submeso
+        ts = OmegaSubmeso.submeso_time_scale(HM.Edges.fᵉ, sm.Tau)
+        col = merge(col, (gbI=z(N + 1, nE), eddyVel=z(N, nE), smTimeScale=dev(ts),
+                          smParams=dev([sm.Ce, sm.LfMin, sm.DsMax])))
+    end
     get(o, :kpp, false) || return col
     # KPP: cell surface stress (only read with SfcStressForcingTendencyEnable),
     # ice fraction (KPP on), 10 m wind (Langmuir on)
@@ -240,3 +263,95 @@ function layered_vert_mix_coeffs!(L::OmegaLayered, u, Mesh; nthreads=DEFAULT_NTH
     return nothing
 end
 
+# ---------------------------------------------------------------------------
+# Mixed-layer depth and submesoscale eddies
+# ---------------------------------------------------------------------------
+"MixedLayerAuxVars::computeVarsOnCell, at the end of computeMomVertAux."
+function layered_mixed_layer!(L::OmegaLayered, Ct, Sa; nthreads=DEFAULT_NTHREADS)
+    o = layered_options(L)
+    get(o, :mld, false) || return nothing
+    a = L.a
+    OmegaEos.compute_specvol!(a.svDispML, L.eos, Ct, Sa, a.refPML, a.minLC, a.maxLC; nthreads)
+    OmegaSubmeso.mixed_layer_depth!(a.mlIdx, a.mlDepth, a.svDispML, a.zInt, a.zMid, a.minLC,
+                                    a.maxLC; nthreads)
+    return nothing
+end
+
+"SubmesoEddies::computeBuoyGrad + computeEddyVelocity (in computeTransportVelocity)."
+function layered_eddy_velocity!(L::OmegaLayered, Mesh; nthreads=DEFAULT_NTHREADS)
+    o = layered_options(L)
+    get(o, :submeso, false) || return nothing
+    a = L.a; E = Mesh.HorzMesh.Edges
+    OmegaSubmeso.submeso_buoyancy_gradient!(a.gbI, a.sv, a.meanHEdge, a.zMid, a.bvf,
+                                            E.cellsOnEdge, E.dcEdge, a.minLEB, a.maxLET; nthreads)
+    OmegaSubmeso.submeso_eddy_velocity!(a.eddyVel, a.mlDepth, a.mlIdx, a.bvf, a.meanHEdge, a.gbI,
+                                        a.smTimeScale, a.zInt, E.cellsOnEdge, E.dcEdge, a.minLC,
+                                        a.minLEB, a.maxLET, a.smParams; nthreads)
+    return nothing
+end
+
+@kernel function ol_add_eddy!(transVel, @Const(ev), @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
+    e = @index(Global, Linear)
+    @inbounds for k in 1:N
+        if k >= minLEB[e] && k <= maxLET[e]
+            transVel[k, e] += ev[k, e]
+        end
+    end
+end
+
+"NormalTransportVelocity += EddyVelocity on the active edge layers."
+function layered_add_eddy_velocity!(L::OmegaLayered, Mesh; nthreads=DEFAULT_NTHREADS)
+    o = layered_options(L)
+    get(o, :submeso, false) || return nothing
+    a = L.a
+    layered_eddy_velocity!(L, Mesh; nthreads)
+    ol_add_eddy!(KA.get_backend(a.transVel), nthreads)(a.transVel, a.eddyVel, a.minLEB, a.maxLET,
+                                                      Val(size(a.transVel, 1)),
+                                                      ndrange=size(a.transVel, 2))
+    return nothing
+end
+
+# ---------------------------------------------------------------------------
+# prepareNextStep (computeAll) parts of the column physics
+# ---------------------------------------------------------------------------
+"""
+    omega_output_contents(O) -> Vector{String}
+
+Contents of every Omega output stream (History and the other `Mode: write`
+streams except restarts), for the diagnostics that only exist to be written.
+"""
+function omega_output_contents(O)
+    out = String[]
+    for (name, st) in get(O, "IOStreams", Dict())
+        (st isa AbstractDict && lowercase(string(get(st, "Mode", ""))) == "write") || continue
+        startswith(string(name), "Restart") && continue
+        append!(out, string.(get(st, "Contents", Any[])))
+    end
+    return unique(out)
+end
+
+"""
+    layered_column_prepare!(L, Prog, Mesh, dt)
+
+The column-physics parts of TimeStepper::prepareNextStep: the submesoscale
+eddy velocity of computeAll's transport velocity, VertAdv's
+VerticalPseudoVelocity (written by the output streams) and the KPP fields
+(TimeStepper::updateKPPFields).
+"""
+function layered_column_prepare!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFAULT_NTHREADS)
+    o = layered_options(L); a = L.a
+    layered_eddy_velocity!(L, Mesh; nthreads)
+    if get(o, :vpv, false)
+        C = Mesh.HorzMesh.PrimaryCells; E = Mesh.HorzMesh.Edges
+        VN, VME, _ = _val_sizes(Mesh)
+        h = Prog.layerThickness[end]
+        # the pseudo-velocity of the flux divergence alone: target = h, so the
+        # ALE term is zero
+        ol_vert_pseudo_velocity!(KA.get_backend(a.vpv), nthreads)(
+            a.vpv, Prog.normalVelocity[end], a.fluxHEdge, h, h, C.nEdgesOnCell, C.edgesOnCell,
+            C.edgeSignOnCell, E.dvEdge, C.areaCell, a.maxLET, a.minLC, a.maxLC, dt, Val(1.0),
+            VN, VME, ndrange=C.nCells)
+    end
+    layered_kpp_update!(L, Prog, Mesh; nthreads)
+    return nothing
+end

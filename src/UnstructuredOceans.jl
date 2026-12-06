@@ -50,8 +50,9 @@ module UnstructuredOceans
     include("ocn/OmegaVertMix.jl")
     include("ocn/OmegaSfcForcing.jl")
     include("ocn/OmegaKPP.jl")
+    include("ocn/OmegaSubmeso.jl")
     export OmegaConstants, TriDiagSolvers, OmegaEos, OmegaVertCoord, OmegaPGrad, OmegaVertMix,
-           OmegaSfcForcing, OmegaKPP
+           OmegaSfcForcing, OmegaKPP, OmegaSubmeso
     include("ocn/PrognosticVars.jl")
     include("ocn/DiagnosticVars.jl")
 

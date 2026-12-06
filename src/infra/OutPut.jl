@@ -361,6 +361,9 @@ end
 Close the output dataset.
 """
 function io_finalize(ds::NCDataset)
+    for x in pop!(_EXTRA_STREAMS, objectid(ds), ())
+        close(x.ds)
+    end
     close(ds)
     return nothing
 end
@@ -421,6 +424,7 @@ function io_initialize_omega(output_filename, Setup::ModelSetup, Mesh, Prog; lay
         # (as Omega) only at the output alarms, not the initial state
         contents = string.(config_get(config_get(Setup.config.streams, "output"), "contents", Any[]))
         io_define_layered!(ds, Setup, Mesh, contents; layered=layered)
+        io_define_extra_streams!(ds, Setup, Mesh, Prog, layered)
         return ds
     end
     io_write_omega_record(ds, Prog, 0.0, 1)
@@ -486,6 +490,11 @@ const _LAYERED_FIELDS = Dict(
                  ("SurfaceFrictionVelocity", ("NCells",), "m s-1", "KPP surface friction velocity u*", L -> _kppf(L, :uStar, :sshCell)),
                  ("SurfaceBuoyancyFlux", ("NCells",), "m2 s-3", "KPP surface buoyancy flux", L -> _kppf(L, :b0, :sshCell)),
                  ("KPPLangmuirFactor", ("NCells",), "1", "KPP Langmuir enhancement factor", L -> haskey(L.a, :kpp) ? L.a.kpp.lfac : one.(Array(L.a.sshCell)))],
+    # single fields named in Contents (mixed_layer_eddies)
+    "BruntVaisalaFreqSq" => [("BruntVaisalaFreqSq", ("NVertLayersP1", "NCells"), "s-2", "squared Brunt-Vaisala frequency", L -> L.a.bvf)],
+    "DenMixLayerDepth" => [("DenMixLayerDepth", ("NCells",), "m", "Mixed Layer Depth", L -> haskey(L.a, :mlDepth) ? L.a.mlDepth : zero(Array(L.a.sshCell)))],
+    "EddyVelocity" => [("EddyVelocity", ("NVertLayers", "NEdges"), "m/s", "Eddy Velocity", L -> haskey(L.a, :eddyVel) ? L.a.eddyVel : zero(Array(L.a.transVel)))],
+    "VerticalPseudoVelocity" => [("VerticalPseudoVelocity", ("NVertLayersP1", "NCells"), "m s-1", "vertical pseudo-velocity", L -> L.a.vpv)],
 )
 # Omega's netCDF fill values (base/FillValues.h): the KPP fields that Omega
 # attaches with FillOnAttach stay at the fill value when KPP is off
@@ -583,6 +592,122 @@ function io_write_omega_record(ds::NCDataset, Prog, t::Float64, frame::Int; laye
                 ds[name][:, frame] = v
             else
                 ds[name][:, :, frame] = v
+            end
+        end
+    end
+    return nothing
+end
+
+# ---------------------------------------------------------------------------
+# Other Omega output streams of the multilayer runs (e.g. mixed_layer_eddies'
+# EddyOutput): every IOStreams entry with `Mode: write`, other than History and
+# the restarts, written as Omega's alarms do: at the first step at or after each
+# multiple of the interval (the next ring time is the previous one plus the
+# interval).
+# ---------------------------------------------------------------------------
+const _EXTRA_STREAMS = Dict{UInt, Any}()
+
+_stream_interval_seconds(p::Dates.Period) =
+    p isa Union{Dates.Second, Dates.Minute, Dates.Hour, Dates.Day} ?
+        Float64(Dates.value(Second(p))) :
+        error("output stream interval $p is not supported (seconds to days only)")
+
+function io_define_extra_streams!(main, Setup, Mesh, Prog, layered)
+    O = get(Setup.config.namelist.dict, "omega", nothing)
+    O === nothing && return nothing
+    streams = Any[]
+    hist = config_get(config_get(Setup.config.streams, "output"), "filename_template")
+    for (name, st) in get(O, "IOStreams", Dict())
+        (st isa AbstractDict && lowercase(string(get(st, "Mode", ""))) == "write") || continue
+        (name == "History" || startswith(string(name), "Restart")) && continue
+        fn = string(get(st, "Filename", ""))
+        (isempty(fn) || fn == hist) && continue
+        occursin('$', fn) && error("Filename templates (\"$fn\") of stream $name are not supported")
+        period = _omega_period(get(st, "Freq", 1), get(st, "FreqUnits", "Never"))
+        period === nothing && continue
+        dt = _stream_interval_seconds(period)
+        contents = string.(get(st, "Contents", Any[]))
+        ds = io_initialize_omega_stream(fn, Setup, Mesh, Prog, contents, layered)
+        push!(streams, (ds=ds, interval=dt, next=Ref(dt), contents=contents))
+    end
+    isempty(streams) || (_EXTRA_STREAMS[objectid(main)] = streams)
+    return nothing
+end
+
+# a stream file holding the Contents groups: "State" (NormalVelocity,
+# PseudoThickness), "Tracers" or single tracer names, and the multilayer fields
+function io_initialize_omega_stream(fn, Setup, Mesh, Prog, contents, layered)
+    clock = Setup.timeManager
+    HM = Mesh.HorzMesh; nV = Mesh.VertMesh.nVertLevels
+    ds = NCDataset(fn, "c")
+    ds.attrib["naming"] = "omega"
+    ds.attrib["Conventions"] = "CF-1.8"
+    ds.attrib["source"] = "UnstructuredOceans.jl"
+    defDim(ds, "time", Inf)
+    defDim(ds, "NCells", HM.PrimaryCells.nCells)
+    defDim(ds, "NEdges", HM.Edges.nEdges)
+    defDim(ds, "NVertLayers", nV)
+    defDim(ds, "NVertLayersP1", nV + 1)
+    start = Dates.format(clock.startTime, "yyyy-mm-dd HH:MM:SS")
+    defVar(ds, "time", Float64, ("time",);
+           attrib = ["units" => "seconds since $start", "calendar" => "noleap",
+                     "long_name" => "time", "standard_name" => "time"])
+    names = tracer_names(Setup.config)
+    fields = Any[]
+    if "State" in contents
+        defVar(ds, "NormalVelocity", Float64, ("NVertLayers", "NEdges", "time");
+               attrib = ["units" => "m s-1",
+                         "long_name" => "velocity component normal to each edge"])
+        defVar(ds, "PseudoThickness", Float64, ("NVertLayers", "NCells", "time");
+               attrib = ["units" => "m", "long_name" => "pseudo-thickness of each layer"])
+        push!(fields, ("NormalVelocity", (L, P) -> P.normalVelocity[end]))
+        push!(fields, ("PseudoThickness", (L, P) -> P.layerThickness[end]))
+    end
+    for (l, n) in enumerate(names)
+        ("Tracers" in contents || n in contents) || continue
+        defVar(ds, n, Float64, ("NVertLayers", "NCells", "time");
+               attrib = ["long_name" => "tracer $n"])
+        push!(fields, (n, (L, P) -> view(P.tracers[end], l, :, :)))
+    end
+    for g in contents
+        for (name, dims, units, long, getter) in get(_LAYERED_FIELDS, g, ())
+            haskey(ds, name) && continue
+            T = name == "OSBLDepthIndex" ? Int32 : Float64
+            fv = name in _KPP_FILLED ? (T == Int32 ? _FILL_I4 : _FILL_REAL) : nothing
+            defVar(ds, name, T, (dims..., "time"); fillvalue = fv,
+                   attrib = ["units" => units, "long_name" => long])
+            push!(fields, (name, (L, P) -> getter(L)))
+        end
+    end
+    _EXTRA_FIELDS[objectid(ds)] = fields
+    return ds
+end
+const _EXTRA_FIELDS = Dict{UInt, Any}()
+
+"""
+    io_write_extra_outputs(ds, Setup, Prog; layered)
+
+Write a record to each additional output stream of the run whose next ring
+time has been reached (called by the run loop after every step; a no-op when
+the run has no such streams).
+"""
+function io_write_extra_outputs(main, Setup, Prog; layered=nothing)
+    streams = get(_EXTRA_STREAMS, objectid(main), nothing)
+    streams === nothing && return nothing
+    clock = Setup.timeManager
+    t = Dates.value(Millisecond(clock.currTime - clock.startTime)) / 1000
+    for s in streams
+        t >= s.next[] || continue
+        s.next[] += s.interval
+        P = Adapt.adapt_structure(KA.CPU(), Prog)
+        frame = s.ds.dim["time"] + 1
+        s.ds["time"][frame] = t
+        for (name, getter) in _EXTRA_FIELDS[objectid(s.ds)]
+            v = Array(getter(layered, P))
+            if ndims(v) == 1
+                s.ds[name][:, frame] = v
+            else
+                s.ds[name][:, :, frame] = v
             end
         end
     end

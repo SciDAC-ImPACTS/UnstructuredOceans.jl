@@ -833,6 +833,7 @@ function layered_mom_vert_aux!(L::OmegaLayered, h, tracers, Mesh; nthreads=DEFAU
                              nthreads)
     OmegaVertCoord.compute_target_thickness!(a.target, a.pInt, Mesh.VertMesh.restingThickness,
                                              a.wts, a.minLC, a.maxLC; nthreads)
+    layered_mixed_layer!(L, Ct, Sa; nthreads)          # MixedLayerAuxVars (Milestone 4)
     return nothing
 end
 
@@ -971,6 +972,7 @@ function layered_transport_aux!(L::OmegaLayered, u, h, Diag, Mesh, dt; add::Val=
     backend = KA.get_backend(h)
     ol_transport_aux!(backend, nthreads)(a.transVel, u, a.transAdd, a.minLEB, a.maxLET, VN,
                                          add, ndrange=E.nEdges)
+    layered_add_eddy_velocity!(L, Mesh; nthreads)      # submesoscale eddies (Milestone 4)
     ol_prov_thickness!(backend, nthreads)(a.provH, h, a.fluxHEdge, a.transVel, C.nEdgesOnCell,
                                           C.edgesOnCell, C.edgeSignOnCell, E.dvEdge, C.areaCell,
                                           a.minLEB, a.maxLET, a.minLC, a.maxLC, dt, VN, VME,
@@ -1095,7 +1097,7 @@ function layered_prepare_step!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFAULT
     layered_transport_aux!(L, Prog.normalVelocity[end], Prog.layerThickness[end], nothing, Mesh,
                            dt; nthreads)
     _copy!(Prog.ssh[end], L.a.sshCell, nthreads)
-    layered_kpp_update!(L, Prog, Mesh; nthreads)       # TimeStepper::updateKPPFields
+    layered_column_prepare!(L, Prog, Mesh, dt; nthreads)   # eddy velocity, KPP (Milestone 4)
     return nothing
 end
 
@@ -1376,7 +1378,9 @@ function ocn_physics_layered(Config, Mesh)
           "TracerHyperDiffTendencyEnable with EddyDiff4 != 0 (tracer del4)")
     check(on("FrazilTendencyEnable"), "FrazilTendencyEnable")
     # surface tracer/thickness forcing, penetrating shortwave, KPP (Milestone 4)
-    copts, cparams = layered_column_physics(O, T, names, nT, (velVMix, trVMix), unsupported)
+    hist = omega_output_contents(O)
+    copts, cparams = layered_column_physics(O, T, names, nT, (velVMix, trVMix), unsupported;
+                                            hist_contents=hist)
     restore = nT > 0 && on("SurfaceTracerRestoringEnable")
     SR = get(O, "SurfaceRestoring", Dict())
     restoreIdx = Int[]
@@ -1391,7 +1395,6 @@ function ocn_physics_layered(Config, Mesh)
 
     check(on("UseCustomTendency"), "UseCustomTendency (multilayer)")
     check(on("Enable", get(O, "RayleighDamping", Dict())), "RayleighDamping")
-    check(on("Enable", get(O, "Submeso", Dict())), "Submeso")
     St = get(O, "State", Dict())
     for key in ("PrescribeVelocityType", "PrescribeThicknessType")
         v = lowercase(string(get(St, key, "None")))
