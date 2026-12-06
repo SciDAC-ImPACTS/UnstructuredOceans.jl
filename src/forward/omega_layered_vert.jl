@@ -6,10 +6,11 @@
 #
 # Ported from components/omega/src/ocn/VertAdv.cpp (e17561c):
 # computeVerticalFluxes, computeStdVAdvTend, computeFCTVAdvTend. On a full
-# column (KMin = 1, KMax = N) these kernels perform exactly the operations of
-# the Milestone 2 kernels TracerTendency.vert_flux!, vert_std_tend! and
-# vert_fct_tend! (which the column tasks were validated with), so those runs
-# are unchanged bit for bit. Interfaces outside [KMin + 1, KMax] carry no flux.
+# column (KMin = 1, KMax = N) these kernels perform the operations of the
+# Milestone 2 kernels TracerTendency.vert_flux!, vert_std_tend! and
+# vert_fct_tend!, except that the FCT tendency adds the rescaled flux
+# difference as Omega does (work + (rBot - rTop)). Interfaces outside
+# [KMin + 1, KMax] carry no flux.
 
 @kernel function olv_vert_flux!(flx, lo, @Const(tr), @Const(h), @Const(w), @Const(coef3rd),
                                 @Const(minLC), @Const(maxLC), ::Val{NT}, ::Val{NV}, ::Val{O},
@@ -122,7 +123,8 @@ end
                     rBot = max(0.0, f) * min(flxOut[l, k + 1, c], flxIn[l, k, c]) +
                            min(0.0, f) * min(flxOut[l, k, c], flxIn[l, k + 1, c])
                 end
-                tend[l, k, c] += work[l, k, c] + rBot - rTop
+                # Omega: WorkTend(K) += RescaledFlux(K+1) - RescaledFlux(K)
+                tend[l, k, c] += work[l, k, c] + (rBot - rTop)
             end
         end
     end

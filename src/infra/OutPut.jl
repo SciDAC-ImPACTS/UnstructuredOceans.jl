@@ -463,6 +463,9 @@ const _LAYERED_FIELDS = Dict(
                          ("NormRelVortEdge", ("NVertLayers", "NEdges"), "m-1 s-1", "curl of horizontal velocity divided by layer thickness, averaged from vertices to edges", L -> L.a.horz.normRelVortE),
                          ("NormPlanetVortEdge", ("NVertLayers", "NEdges"), "m-1 s-1", "Earth's rotational vorticity divided by layer thickness, averaged from vertices to edges", L -> L.a.horz.normPlanetVortE),
                          ("VelocityDivCell", ("NVertLayers", "NCells"), "s-1", "divergence of horizontal velocity", L -> L.a.horz.velDivCell),
+                         ("VelDel2Edge", ("NVertLayers", "NEdges"), "m-1 s-1", "Laplacian of horizontal velocity on edges", L -> L.a.horz.del2Edge),
+                         ("VelDel2DivCell", ("NVertLayers", "NCells"), "m-2 s-1", "divergence of the velocity Laplacian", L -> L.a.horz.del2DivCell),
+                         ("VelDel2RelVortVertex", ("NVertLayers", "NVertices"), "m-2 s-1", "curl of the velocity Laplacian", L -> L.a.horz.del2RelVortV),
                          ("NormalTransportVelocity", ("NVertLayers", "NEdges"), "m s-1", "normal transport velocity", L -> L.a.transVel),
                          ("ProvPseudoThickness", ("NVertLayers", "NCells"), "m", "provisional pseudo-thickness after horizontal thickness flux", L -> L.a.provH)],
 )
