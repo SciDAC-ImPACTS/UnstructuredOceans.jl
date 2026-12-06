@@ -118,8 +118,7 @@ end
     # unported multilayer stepper and switches raise errors
     for edit in (s -> replace(s, "TimeStepper: SplitExplicitRK2" => "TimeStepper: RungeKutta2"),
                  s -> replace(replace(s, "TimeStepper: SplitExplicitRK2" => "TimeStepper: RungeKutta4"),
-                              "SSHTendencyEnable: false" => "SSHTendencyEnable: true"),
-                 s -> replace(s, "MeshScalingEnable: false" => "MeshScalingEnable: true"))
+                              "SSHTendencyEnable: false" => "SSHTendencyEnable: true"))
         dir = planar_case_dir("barotropic_channel"; edit=edit)
         cd(dir) do
             Setup, _, _, _ = ocn_init("omega.yml")

@@ -141,7 +141,7 @@ and the surface stress (projected on the edge normals, Omega
 function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
                       eosParams=(DRhoDT=-0.2, DRhoDS=0.8, RhoT0S0=1000.0),
                       vmixParams=OmegaVertMix.default_vmix_params(), dragCoeff=0.0,
-                      piston=0.0, colParams=nothing)
+                      piston=0.0, colParams=nothing, rayleighCoeff=0.0, meshScaling=false)
     HM = Mesh.HorzMesh; VM = Mesh.VertMesh
     backend = KA.get_backend(HM.Edges.dcEdge)
     N = VM.nVertLevels
@@ -219,7 +219,8 @@ function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
         # vertical mixing
         vertDiff=z(N + 1, nC), vertVisc=z(N + 1, nC), ri=z(N + 1, nC), riSm=z(N + 1, nC),
         vt=z(N, nE), vmWork=OmegaVertMix.VertMixWorkspace(backend, N, nC, nE; nTracers=nT),
-        vmixParams=dev(Float64.(vmixParams)), dragParams=dev([Float64(dragCoeff), 0.0]),
+        vmixParams=dev(Float64.(vmixParams)),
+        dragParams=dev([Float64(dragCoeff), Float64(rayleighCoeff)]),   # [BottomDragCoeff, RayleighDampingCoeff]
         uTmp=z(N, nE), trTmp=z(nT, N, nC), eoeT=dev(eoeT), woeT=dev(woeT),
         # forcing
         normalStress=dev(stress), climo=dev(climo), piston=dev([Float64(piston)]),
@@ -230,10 +231,45 @@ function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
         provis=get(opts, :stepper, :se) === :rk4 ?
                (h=z(N, nC), u=z(N, nE), tr=z(nTracers, N, nC),
                 coef=layered_rk4_coefs(_layered_dt(Config), backend)) : nothing,
+        # HorzMesh MeshScalingDel2/Del4 (nothing: MeshScalingEnable false)
+        meshScaling=meshScaling ? map(dev, omega_mesh_scaling(Adapt.adapt(Array, HM))) : nothing,
     )
     # Milestone 4 column physics (forward/omega_layered_column.jl)
     a = merge(a, layered_column_arrays(Config, Mesh, opts, colParams, nTracers, backend))
     return OmegaLayered(opts, a, eos)
+end
+
+"""
+    omega_mesh_scaling(HorzMesh) -> (del2, del4)
+
+Omega `HorzMesh::computeMeshScaling` with `MeshScalingEnable`: per edge,
+`CellWidth = 2 sqrt((AreaCell0 + AreaCell1) / 2π)`, `MeshScalingDel2 =
+CellWidth / MedianCellWidth` and `MeshScalingDel4 = MeshScalingDel2^3`, where
+`MedianCellWidth` is the median over cells of `2 sqrt(AreaCell / π)` (the mean
+of the two middle values for an even count, as `computeMedianCellWidth`).
+Boundary edges, which the mixing terms skip, get 1. Host arrays.
+"""
+function omega_mesh_scaling(HM)
+    area = Array(HM.PrimaryCells.areaCell)
+    coe = Array(HM.Edges.cellsOnEdge)
+    nE = size(coe, 2)
+    widths = [2.0 * sqrt(a / pi) for a in area]
+    n = length(widths)
+    sorted = sort(widths)
+    mid = n ÷ 2                               # 0-based index of std::nth_element's Mid
+    median = sorted[mid + 1]
+    iseven(n) && (median = 0.5 * (median + sorted[mid]))
+    median > 0 || error("median cell width must be positive, got $median")
+    s2 = ones(nE); s4 = ones(nE)
+    for e in 1:nE
+        c0 = coe[1, e]; c1 = coe[2, e]
+        (1 <= c0 <= length(area) && 1 <= c1 <= length(area)) || continue
+        w = 2.0 * sqrt((area[c0] + area[c1]) / (2.0 * pi))
+        d2 = w / median
+        s2[e] = d2
+        s4[e] = d2 * d2 * d2
+    end
+    return (del2=s2, del4=s4)
 end
 
 # ---------------------------------------------------------------------------
@@ -1076,7 +1112,8 @@ function layered_vertical_mixing!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFA
     if o.velVMix
         OmegaVertMix.vel_vert_mix_implicit!(a.uTmp, u, a.vmWork, a.sv, a.keCell, h, a.vertVisc,
                                             E.cellsOnEdge, a.minLEB, a.maxLET, dt, a.dragParams;
-                                            bottom_drag=o.drag === :implicit, nthreads)
+                                            bottom_drag=o.drag === :implicit,
+                                            rayleigh=o.rayleigh, nthreads)
         _copy!(u, a.uTmp, nthreads)
     end
     if o.trVMix && size(tr, 1) > 0
@@ -1313,8 +1350,8 @@ function ocn_physics_layered(Config, Mesh)
     pv, ke = on("PVTendencyEnable"; default=true), on("KETendencyEnable"; default=true)
     check(!pv && ke, "KETendencyEnable without PVTendencyEnable (multilayer)")
     del2 = on("VelDiffTendencyEnable"); del4 = on("VelHyperDiffTendencyEnable")
-    check((del2 || del4) && on("MeshScalingEnable", get(O, "HorzMesh", Dict())),
-          "HorzMesh.MeshScalingEnable")
+    # HorzMesh.MeshScalingEnable scales ViscDel2/ViscDel4 per edge (omega_mesh_scaling)
+    meshScaling = on("MeshScalingEnable", get(O, "HorzMesh", Dict()))
 
     # pressure gradient
     PG = get(O, "PressureGrad", Dict())
@@ -1406,7 +1443,13 @@ function ocn_physics_layered(Config, Mesh)
     piston = _cfg_float(get(SR, "PistonVelocity", 1.585e-5))
 
     check(on("UseCustomTendency"), "UseCustomTendency (multilayer)")
-    check(on("Enable", get(O, "RayleighDamping", Dict())), "RayleighDamping")
+    # Rayleigh damping: implicit, in the velocity vertical-mixing solve
+    RD = get(O, "RayleighDamping", Dict())
+    rayleigh = on("Enable", RD)
+    rayleighCoeff = rayleigh ? _cfg_float(get(RD, "DampingCoeff", 0.0)) : 0.0
+    check(rayleigh && !velVMix,
+          "RayleighDamping Enable without VelVertMixTendencyEnable (Omega aborts)")
+    check(rayleigh && rayleighCoeff < 0, "RayleighDamping.DampingCoeff < 0 (Omega aborts)")
     St = get(O, "State", Dict())
     for key in ("PrescribeVelocityType", "PrescribeThicknessType")
         v = lowercase(string(get(St, key, "None")))
@@ -1425,11 +1468,12 @@ function ocn_physics_layered(Config, Mesh)
             sfcStress=on("SfcStressForcingTendencyEnable"),
             restore=restore && !isempty(restoreIdx), restoreIdx=Tuple(restoreIdx),
             velVMix=velVMix, trVMix=trVMix, shear=shear, conv=conv, riSmoothLoops=riLoops,
-            drag=drag, iTemp=Int(iTemp), iSalt=Int(iSalt), ke=ke,
+            drag=drag, iTemp=Int(iTemp), iSalt=Int(iSalt), ke=ke, rayleigh=rayleigh,
             keepTend="NormalVelocityTend" in _layered_history_contents(Config))
     opts = merge(opts, copts)
     L = OmegaLayered(Config, Mesh, opts; nTracers=nT, eosParams=eosParams,
                      vmixParams=vmixParams, dragCoeff=dragCoeff, piston=piston,
-                     colParams=cparams)
+                     colParams=cparams, rayleighCoeff=rayleighCoeff,
+                     meshScaling=meshScaling && (del2 || del4))
     return (layered=L,)
 end

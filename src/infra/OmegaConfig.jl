@@ -55,6 +55,9 @@ function omega_interval_seconds(s::AbstractString)
 end
 omega_interval_seconds(x::Real) = Float64(x)
 
+_omega_interval_string(x) = x isa AbstractString &&
+    occursin(r"^\s*\d+:\d+:\d+(?:\.\d*)?\s*$", x) ? "0000_" * strip(x) : x
+
 """
     omega_to_internal(raw) -> (namelist::Dict, streams::Dict)
 
@@ -67,6 +70,17 @@ function omega_to_internal(raw::AbstractDict)
     T  = _get(O, "Tendencies"; default=Dict{Any,Any}())
     IO = _get(O, "IOStreams"; default=Dict{Any,Any}())
 
+    # Omega TimeIntervals may omit the day field ("01:00:00", as Polaris writes
+    # for the realistic_global tasks); give them one so they parse as
+    # durations, not times of day
+    for key in ("TimeStep",)
+        haskey(TI, key) && (TI[key] = _omega_interval_string(TI[key]))
+    end
+    MSS = get(TI, "ModeSplitShare", nothing)
+    MSS isa AbstractDict && haskey(MSS, "BtrTimeStep") &&
+        (MSS["BtrTimeStep"] = _omega_interval_string(MSS["BtrTimeStep"]))
+    get(TI, "StopType", "AtTime") == "AfterDuration" && haskey(TI, "StopCriterion") &&
+        (TI["StopCriterion"] = _omega_interval_string(TI["StopCriterion"]))
     start_time = get(TI, "StartTime", "0001-01-01_00:00:00")
     stop_type  = get(TI, "StopType", "AtTime")
     stop_crit  = get(TI, "StopCriterion", "none")
