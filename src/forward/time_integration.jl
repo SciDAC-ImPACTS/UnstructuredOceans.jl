@@ -182,7 +182,11 @@ function advance_time_levels!(Prog::PrognosticVars; nthreads=DEFAULT_NTHREADS)
         # Here: set first entry of Vector{Array} equal to second
 
         # some short hand for this would be nice
-        if ndim == 1
+        if ndim == 3
+            # tracers (nTracers, nVertLevels, nCells): linear copy; empty if no tracers
+            n = length(field[1])
+            n > 0 && kernel2d!(field[1], field[2], n, ndrange=n)
+        elseif ndim == 1
             #field[:,end-1] .= field[:,end]
             #@show size(field), size(field)[1]
             kernel2d!(field[1], field[2], size(field[1])[1], ndrange=size(field[1])[1])
@@ -243,6 +247,11 @@ function ocn_timestep(dt,
                       forcings=(UnstructuredOceans.NormalVelocity.WindForcing,),
                       thicknessForcings=(),
                       mixing=(UnstructuredOceans.NormalVelocity.Del2,),
+                      pressureGradient=UnstructuredOceans.NormalVelocity.sshGradient,
+                      thicknessFlux::Val=Val(true),
+                      tracerHorzAdv=nothing,
+                      tracerVertAdv=UnstructuredOceans.TracerTendency.NoVertTracerAdv,
+                      prescribeVelocity=PrescribeNone,
                       viscDel2=nothing,
                       simTime=nothing,
                       nthreads=DEFAULT_NTHREADS)
@@ -259,14 +268,20 @@ function ocn_timestep(dt,
     a = (0.5, 0.5, 1.0)
     b = (1.0/6.0, 1.0/3.0, 1.0/3.0, 1.0/6.0)
     c = (0.0, 0.5, 0.5, 1.0)   # stage times t_n + c*dt (for time-dependent forcing)
+    # Omega RungeKutta4Stepper: RKProj (projection interval of the vertical
+    # transport velocity's ALE term) and the accumulated stage time at which the
+    # velocity is prescribed (ForcingStageTime += RKA[stage]*dt)
+    proj = (0.5, 0.5, 1.0, 1.0)
+    cPrescribe = (0.0, 0.5, 1.0, 2.0)
     stageTime = simTime === nothing ? nothing : similar(simTime)
+    withTracers = tracerHorzAdv !== nothing
 
     # After advance_time_levels!, both [end-1] and [end] hold y_n.
     # [end-1] is the read-only current state; [end] is scratch for substeps.
     normalVelocityCurr   = Prog.normalVelocity[end-1]   # Matrix (nVertLevels × nEdges)
     layerThicknessCurr   = Prog.layerThickness[end-1]   # Matrix (nVertLevels × nCells)
 
-    @unpack ssh, normalVelocity, layerThickness = Prog
+    @unpack ssh, normalVelocity, layerThickness, tracers = Prog
 
     nEdges      = Mesh.HorzMesh.Edges.nEdges
     nCells      = Mesh.HorzMesh.PrimaryCells.nCells
@@ -277,6 +292,13 @@ function ocn_timestep(dt,
     accumulate! = rk4_accumulate!(backend, nthreads)
     copy!       = rk4_copy!(backend, nthreads)
     ssh_kernel! = update_sea_surface_height!(backend, nthreads)
+
+    # Omega prescribeState(State, Cur, State, Cur, t^n) at the first stage: the
+    # current velocity itself is reset (both time levels alias the stage-1 state)
+    prescribe_velocity!(normalVelocityCurr, Mesh, simTime, dt, Val(cPrescribe[1]),
+                        prescribeVelocity; nthreads=nthreads)
+    prescribe_velocity!(normalVelocity[end], Mesh, simTime, dt, Val(cPrescribe[1]),
+                        prescribeVelocity; nthreads=nthreads)
 
     # Accumulators start at y_n; each stage adds b[k]*dt*k_i so the final value is
     # y_{n+1} = y_n + dt/6*(k1 + 2k2 + 2k3 + k4). Kept as their own device arrays so
@@ -289,34 +311,107 @@ function ocn_timestep(dt,
     copy!(normalVelocityNew, normalVelocityCurr, nEdges, ndrange=(nEdges, nVertLevels))
     copy!(layerThicknessNew, layerThicknessCurr, nCells, ndrange=(nCells, nVertLevels))
 
+    # tracers: Omega weightTracers / updateTracersByTend / accumulateTracersUpdate /
+    # finalizeTracersUpdate. The accumulator holds h φ.
+    if withTracers
+        tracersCurr = tracers[end-1]
+        nTr = size(tracersCurr, 1)
+        tracersNew = similar(tracersCurr)
+        weight! = tracer_weight!(backend, nthreads)
+        trsub!  = tracer_substep!(backend, nthreads)
+        tracc!  = tracer_accumulate!(backend, nthreads)
+        weight!(tracersNew, tracersCurr, layerThicknessCurr, Val(nTr), ndrange=(nCells, nVertLevels))
+    end
+
     diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
 
     for RK_step in 1:4
         set_stage_time!(stageTime, simTime, dt, Val(c[RK_step]), backend)
-        compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis, forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=stageTime, nthreads=nthreads)
-        compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh; thicknessForcings=thicknessForcings, stageTime=stageTime, nthreads=nthreads)
+        compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis, forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=stageTime, pressureGradient=pressureGradient, nthreads=nthreads)
+        compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh; thicknessForcings=thicknessForcings, stageTime=stageTime, thicknessFlux=thicknessFlux, nthreads=nthreads)
+        if withTracers
+            compute_tracer_tendency!(Tend, Prog, Diag, Mesh, dt; horizontal=tracerHorzAdv,
+                                     vertical=tracerVertAdv, projDt=Val(proj[RK_step]),
+                                     nthreads=nthreads)
+        end
 
         @unpack tendNormalVelocity, tendLayerThickness = Tend
 
         if RK_step < 4
             substep!(normalVelocity[end], normalVelocityCurr, tendNormalVelocity, dt, nEdges, Val(a[RK_step]), ndrange=(nEdges, nVertLevels))
             substep!(layerThickness[end], layerThicknessCurr, tendLayerThickness, dt, nCells, Val(a[RK_step]), ndrange=(nCells, nVertLevels))
+            prescribe_velocity!(normalVelocity[end], Mesh, simTime, dt, Val(cPrescribe[RK_step+1]),
+                                prescribeVelocity; nthreads=nthreads)
+            if withTracers
+                trsub!(tracers[end], tracersCurr, layerThicknessCurr, layerThickness[end],
+                       Tend.tendTracers, dt, Val(a[RK_step]), Val(nTr),
+                       ndrange=(nCells, nVertLevels))
+            end
             ssh_kernel!(ssh[end], layerThickness[end], Mesh.VertMesh.restingThicknessSum, ssh_length, nVertLevels, ndrange=ssh_length)
             diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
         end
 
         accumulate!(normalVelocityNew, tendNormalVelocity, dt, nEdges, Val(b[RK_step]), ndrange=(nEdges, nVertLevels))
         accumulate!(layerThicknessNew, tendLayerThickness, dt, nCells, Val(b[RK_step]), ndrange=(nCells, nVertLevels))
+        if withTracers
+            tracc!(tracersNew, Tend.tendTracers, dt, Val(b[RK_step]), Val(nTr),
+                   ndrange=(nCells, nVertLevels))
+        end
     end
 
     copy!(normalVelocity[end], normalVelocityNew, nEdges, ndrange=(nEdges, nVertLevels))
     copy!(layerThickness[end], layerThicknessNew, nCells, ndrange=(nCells, nVertLevels))
+    if withTracers
+        tracer_finalize!(backend, nthreads)(tracers[end], tracersNew, layerThickness[end],
+                                            Val(nTr), ndrange=(nCells, nVertLevels))
+    end
     ssh_kernel!(ssh[end], layerThickness[end], Mesh.VertMesh.restingThicknessSum, ssh_length, nVertLevels, ndrange=ssh_length)
 
-    @pack! Prog = ssh, normalVelocity, layerThickness
+    @pack! Prog = ssh, normalVelocity, layerThickness, tracers
 
-    diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
     advance_sim_time!(simTime, dt, backend)
+    # Omega RungeKutta4Stepper::doStep ends with prepareNextStep, which prescribes
+    # the state at the new time t^{n+1} before the auxiliary state is recomputed
+    # (and before the step is written out). Without this the stored velocity is the
+    # one prescribed at t^n (all momentum tendencies are off), so a history record
+    # lags Omega's by one step. Transport is unchanged: the next step prescribes
+    # the same t^{n+1} velocity again at its first stage.
+    prescribe_velocity!(normalVelocity[end], Mesh, simTime, dt, Val(cPrescribe[1]),
+                        prescribeVelocity; nthreads=nthreads)
+    diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
+end
+
+# Omega TimeStepper::weightTracers: acc = φ h
+@kernel function tracer_weight!(acc, @Const(tr), @Const(h), ::Val{NT}) where {NT}
+    j, k = @index(Global, NTuple)
+    @inbounds for l in 1:NT
+        acc[l, k, j] = tr[l, k, j] * h[k, j]
+    end
+end
+
+# Omega TimeStepper::updateTracersByTend: φ* = (φ^n h^n + A dt R) / h*
+@kernel function tracer_substep!(out, @Const(tr), @Const(h0), @Const(h1), @Const(tend), @Const(dt),
+                                 ::Val{A}, ::Val{NT}) where {A, NT}
+    j, k = @index(Global, NTuple)
+    @inbounds for l in 1:NT
+        out[l, k, j] = (tr[l, k, j] * h0[k, j] + A * dt[1] * tend[l, k, j]) / h1[k, j]
+    end
+end
+
+# Omega TimeStepper::accumulateTracersUpdate
+@kernel function tracer_accumulate!(acc, @Const(tend), @Const(dt), ::Val{B}, ::Val{NT}) where {B, NT}
+    j, k = @index(Global, NTuple)
+    @inbounds for l in 1:NT
+        acc[l, k, j] = acc[l, k, j] + B * dt[1] * tend[l, k, j]
+    end
+end
+
+# Omega TimeStepper::finalizeTracersUpdate: φ^{n+1} = acc / h^{n+1}
+@kernel function tracer_finalize!(out, @Const(acc), @Const(h), ::Val{NT}) where {NT}
+    j, k = @index(Global, NTuple)
+    @inbounds for l in 1:NT
+        out[l, k, j] = acc[l, k, j] / h[k, j]
+    end
 end
 
 # Model time (seconds since the run start) lives in a 1-element device array so
@@ -380,6 +475,8 @@ function ocn_timestep(timestep,
                       forcings=(UnstructuredOceans.NormalVelocity.WindForcing,),
                       thicknessForcings=(),
                       mixing=(UnstructuredOceans.NormalVelocity.Del2,),
+                      pressureGradient=UnstructuredOceans.NormalVelocity.sshGradient,
+                      thicknessFlux::Val=Val(true),
                       viscDel2=nothing,
                       simTime=nothing,
                       nthreads=DEFAULT_NTHREADS)
@@ -395,10 +492,10 @@ function ocn_timestep(timestep,
     diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
 
     # compute normalVelocity tenedency
-    compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis, forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=simTime, nthreads=nthreads)
+    compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis, forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=simTime, pressureGradient=pressureGradient, nthreads=nthreads)
 
     # compute layerThickness tendency
-    compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh; thicknessForcings=thicknessForcings, stageTime=simTime, nthreads=nthreads)
+    compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh; thicknessForcings=thicknessForcings, stageTime=simTime, thicknessFlux=thicknessFlux, nthreads=nthreads)
 
     # update the state variables by the tendencies
     nEdges      = Mesh.HorzMesh.Edges.nEdges
@@ -456,6 +553,8 @@ function ocn_timestep(timestep,
                       forcings=(UnstructuredOceans.NormalVelocity.WindForcing,),
                       thicknessForcings=(),
                       mixing=(UnstructuredOceans.NormalVelocity.Del2,),
+                      pressureGradient=UnstructuredOceans.NormalVelocity.sshGradient,
+                      thicknessFlux::Val=Val(true),
                       viscDel2=nothing,
                       simTime=nothing,
                       nthreads=DEFAULT_NTHREADS)
@@ -473,7 +572,7 @@ function ocn_timestep(timestep,
     set_stage_time!(stageTime, simTime, timestep, Val(1.0), backend)
     compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis,
         forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=stageTime,
-        nthreads=nthreads)
+        pressureGradient=pressureGradient, nthreads=nthreads)
     step!(normalVelocity[end], Tend.tendNormalVelocity, timestep, nEdges,
           ndrange=(nEdges, nVertLevels))
 
@@ -481,7 +580,8 @@ function ocn_timestep(timestep,
     diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
     set_stage_time!(stageTime, simTime, timestep, Val(0.0), backend)
     compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh;
-        thicknessForcings=thicknessForcings, stageTime=stageTime, nthreads=nthreads)
+        thicknessForcings=thicknessForcings, stageTime=stageTime, thicknessFlux=thicknessFlux,
+        nthreads=nthreads)
     step!(layerThickness[end], Tend.tendLayerThickness, timestep, nCells,
           ndrange=(nCells, nVertLevels))
 
@@ -503,6 +603,8 @@ function ocn_timestep(timestep,
                       forcings=(UnstructuredOceans.NormalVelocity.WindForcing,),
                       thicknessForcings=(),
                       mixing=(UnstructuredOceans.NormalVelocity.Del2,),
+                      pressureGradient=UnstructuredOceans.NormalVelocity.sshGradient,
+                      thicknessFlux::Val=Val(true),
                       viscDel2=nothing,
                       simTime=nothing,
                       nthreads=DEFAULT_NTHREADS) where {N}
@@ -527,7 +629,7 @@ function ocn_timestep(timestep,
         set_stage_time!(stageTime, simTime, timestep, Val(iter == 1 ? 0.0 : 0.5), backend)
         compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis,
             forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=stageTime,
-            nthreads=nthreads)
+            pressureGradient=pressureGradient, nthreads=nthreads)
         substep!(uS, uN, Tend.tendNormalVelocity, timestep, nEdges, Val(0.5),
                  ndrange=(nEdges, nVertLevels))
 
@@ -535,7 +637,8 @@ function ocn_timestep(timestep,
         diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
         set_stage_time!(stageTime, simTime, timestep, Val(0.5), backend)
         compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh;
-            thicknessForcings=thicknessForcings, stageTime=stageTime, nthreads=nthreads)
+            thicknessForcings=thicknessForcings, stageTime=stageTime, thicknessFlux=thicknessFlux,
+        nthreads=nthreads)
         substep!(hS, hN, Tend.tendLayerThickness, timestep, nCells, Val(final ? 1.0 : 0.5),
                  ndrange=(nCells, nVertLevels))
         if final
