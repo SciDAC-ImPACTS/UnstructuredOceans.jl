@@ -37,7 +37,8 @@ end
         include_isolated("ocn/omega_m3/runtests_m3.jl")
     end
 
-    # Omega multilayer split-explicit dynamics (Polaris ocean/column inputs)
+    # Omega multilayer split-explicit dynamics (Polaris ocean/column inputs,
+    # including the Milestone 4 surface forcing, shortwave and KPP cases)
     # against real Omega output, and the errors on unported switches
     @testset "Omega multilayer dynamics" begin
         include_isolated("ocn/omega_layered/test_layered.jl")
@@ -62,6 +63,7 @@ end
             include_isolated("enzyme/test_Enzyme_tracers.jl")
             include_isolated("enzyme/test_Enzyme_omega_layered.jl")
             include_isolated("enzyme/test_Enzyme_omega_planar.jl")
+            include_isolated("enzyme/test_Enzyme_omega_column.jl")
         end
     end
 end

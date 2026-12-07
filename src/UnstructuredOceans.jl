@@ -48,7 +48,11 @@ module UnstructuredOceans
     include("ocn/OmegaVertCoord.jl")
     include("ocn/OmegaPGrad.jl")
     include("ocn/OmegaVertMix.jl")
-    export OmegaConstants, TriDiagSolvers, OmegaEos, OmegaVertCoord, OmegaPGrad, OmegaVertMix
+    include("ocn/OmegaSfcForcing.jl")
+    include("ocn/OmegaKPP.jl")
+    include("ocn/OmegaSubmeso.jl")
+    export OmegaConstants, TriDiagSolvers, OmegaEos, OmegaVertCoord, OmegaPGrad, OmegaVertMix,
+           OmegaSfcForcing, OmegaKPP, OmegaSubmeso
     include("ocn/PrognosticVars.jl")
     include("ocn/DiagnosticVars.jl")
 
@@ -70,6 +74,7 @@ module UnstructuredOceans
     include("forward/omega_layered_vert.jl")
     include("forward/omega_layered_hadv.jl")
     include("forward/omega_layered_unsplit.jl")
+    include("forward/omega_layered_column.jl")
     include("forward/run_loop.jl")
 
     ###

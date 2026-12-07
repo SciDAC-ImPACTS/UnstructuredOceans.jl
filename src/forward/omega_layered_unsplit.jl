@@ -130,14 +130,16 @@ _first_proj(L::OmegaLayered) = _layered_stepper(L) === :rk4 ? Val(0.5) : Val(1.0
     layered_prepare_step_unsplit!(L, Prog, Diag, Mesh, dt)
 
 TimeStepper::prepareNextStep of the unsplit steppers: AuxiliaryState::computeAll
-of the current state with ProjDt = FirstProjFactor * dt, and `Prog.ssh[end]`
-= `SshCell`.
+of the current state with ProjDt = FirstProjFactor * dt, `Prog.ssh[end]`
+= `SshCell`, and the column physics of every stepper's prepareNextStep (eddy
+velocity, TimeStepper::updateKPPFields).
 """
 function layered_prepare_step_unsplit!(L::OmegaLayered, Prog, Diag, Mesh, dt;
                                        nthreads=DEFAULT_NTHREADS)
     S = _lview(Prog.layerThickness[end], Prog.normalVelocity[end], Prog.tracers[end])
     layered_compute_all!(L, S, Diag, Mesh, dt; proj=_first_proj(L), nthreads)
     _copy!(Prog.ssh[end], L.a.sshCell, nthreads)
+    layered_column_prepare!(L, Prog, Mesh, dt; nthreads)   # eddy velocity, KPP (Milestone 4)
     return nothing
 end
 
