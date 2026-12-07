@@ -62,6 +62,12 @@ end
         include_isolated("ocn/omega_global/test_global_terms.jl")
     end
 
+    # realistic_global inputs and outputs: a vertical coordinate without
+    # MinLayerCell, Omega's GlobalStats analysis file
+    @testset "Omega realistic_global I/O" begin
+        include_isolated("ocn/omega_global/test_realistic.jl")
+    end
+
     if _has_gpu
         @testset "GPU Tests" begin
             include("ocn/test_GPU.jl")
@@ -77,6 +83,7 @@ end
             include_isolated("enzyme/test_Enzyme_omega_planar.jl")
             include_isolated("enzyme/test_Enzyme_omega_column.jl")
             include_isolated("enzyme/test_Enzyme_omega_m5.jl")
+            include_isolated("enzyme/test_Enzyme_omega_realistic.jl")
         end
     end
 end

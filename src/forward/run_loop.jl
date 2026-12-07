@@ -5,14 +5,27 @@ using KernelAbstractions
 const _SSH_MAX  = 1e4   # [m]   — unreachable by any physical barotropic gyre
 const _VEL_MAX  = 1e3   # [m/s] — well above any ocean speed
 
-function _check_diverged(Prog, step, sim_time)
+# smallest layer thickness over the active layers: the Omega multilayer
+# dynamics keep zero thickness in the layers below the sea floor (partial
+# columns), which are not a sign of divergence
+_min_active_thickness(h, ::Nothing) = minimum(h)
+function _min_active_thickness(h, layered)
+    hh = Array(h); lo = Array(layered.a.minLC); hi = Array(layered.a.maxLC)
+    m = Inf
+    for c in axes(hh, 2), k in lo[c]:hi[c]
+        m = min(m, hh[k, c])
+    end
+    return m
+end
+
+function _check_diverged(Prog, step, sim_time; layered=nothing)
     ssh  = Prog.ssh[end]
     vel  = Prog.normalVelocity[end]
     h    = Prog.layerThickness[end]
 
     max_ssh = maximum(abs, ssh)
     max_vel = maximum(abs, vel)
-    min_h   = minimum(h)
+    min_h   = _min_active_thickness(h, layered)
 
     diverged = false
     if any(isnan, ssh) || any(isnan, vel)
@@ -103,7 +116,8 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
             pct      = 100.0 * step / total_steps
             sim_time = Dates.format(clock.currTime, "yyyy-mm-dd HH:MM:SS")
 
-            diverged, max_ssh, max_vel = _check_diverged(Prog, step, sim_time)
+            diverged, max_ssh, max_vel = _check_diverged(Prog, step, sim_time;
+                                                         layered=get(physics, :layered, nothing))
             diverged && break
 
             @printf("  step %8d / %d  (%5.1f%%)  sim=%-20s  wall=%5.0fs  %7.1f steps/s  ETA %6.0fs  |ssh|=%8.2e  |vel|=%8.2e\n",

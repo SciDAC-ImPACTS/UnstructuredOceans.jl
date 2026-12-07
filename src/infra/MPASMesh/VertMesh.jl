@@ -123,8 +123,13 @@ function VerticalMesh(mesh_fp, mesh; backend=KA.CPU(), partial_cells=_ -> false)
     # end
     
     nVertLevels = ds.dim["nVertLevels"]
-    minLevelCell = ds["minLevelCell"][:]
-    maxLevelCell = ds["maxLevelCell"][:]
+    nCells = ds.dim["nCells"]
+    # Omega VertCoord::setStreamArrays: a file without MinLayerCell (e.g. the
+    # Polaris realistic_global QU240 input) uses the top layer, and one without
+    # MaxLayerCell the bottom layer (1-based here, as the files store them)
+    minLevelCell = haskey(ds, "minLevelCell") ? ds["minLevelCell"][:] : ones(Int32, nCells)
+    maxLevelCell = haskey(ds, "maxLevelCell") ? ds["maxLevelCell"][:] :
+                   fill(Int32(nVertLevels), nCells)
     restingThickness = read_first_time(ds["restingThickness"], 2)
 
     # check that the vertical mesh is stacked. Partial-cell / variable-column
