@@ -6,6 +6,10 @@ module UnstructuredOceans
            PrescribeNone, PrescribeInit, PrescribeNonDivergent, PrescribeDivergent
     export write_netcdf, io_initialize, io_write_timestep, io_finalize
     export Clock, OneTimeAlarm, PeriodicAlarm
+    # automatic differentiation of whole runs (forward/ad_support.jl)
+    export AbstractLoss, SshSquared, WeightedSum, Misfit, RegionTracerContent, TimeIntegrated,
+           ocn_loss!, ocn_loss_value, ocn_checkpoint_copy, layered_params, layered_carry,
+           layered_param_paths, layered_carry_paths, layered_static_paths
 
     # MPASMesh
     export VerticalMesh, read_horz_mesh, Mesh, HorzMesh, Constants, ForcingVars, TransportVars,
@@ -80,6 +84,8 @@ module UnstructuredOceans
     include("forward/omega_layered_unsplit.jl")
     include("forward/omega_layered_column.jl")
     include("forward/run_loop.jl")
+    # losses, checkpointed state and parameters for AD of whole runs
+    include("forward/ad_support.jl")
 
     ###
     ### Needed so we can export names from sub-modules at the top level

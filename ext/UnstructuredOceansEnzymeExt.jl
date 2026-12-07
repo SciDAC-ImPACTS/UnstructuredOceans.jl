@@ -70,4 +70,30 @@ Enzyme.EnzymeRules.inactive_type(::Type{<:PeriodicAlarm}) = true
 # augmented-forward kernels fault with an illegal address. Removing `@Const` did not
 # slow down the forward model on an A100.
 
+# ---------------------------------------------------------------------------
+# Shadows and forward mode of a whole model (src/forward/ad_support.jl)
+# ---------------------------------------------------------------------------
+import UnstructuredOceans: OceanModel
+
+# Zero shadow of an OceanModel: separate zero arrays for Prog, Diag, Tend, dt,
+# simTime, viscDel2 and every array of `physics` (the multilayer carry-over
+# state, parameters and scratch each get their own shadow, so no adjoint is ever
+# accumulated into a primal array); the mesh is aliased (inactive). Integer
+# arrays (layer indices) are inactive and alias their primal (Enzyme.make_zero).
+function UnstructuredOceans.ocn_init_shadows(model::OceanModel{TS}) where {TS}
+    z(x) = x === nothing ? nothing : Enzyme.make_zero(x)
+    return OceanModel(TS, z(model.Prog), z(model.Diag), z(model.Tend), model.Mesh, z(model.dt);
+                      viscDel2=z(model.viscDel2), simTime=z(model.simTime),
+                      physics=Enzyme.make_zero(model.physics))
+end
+
+# Forward-mode tangent of `nsteps` steps: d_model holds the seed on entry (e.g.
+# a parameter entry of layered_params(d_model.physics.layered) set to 1) and the
+# tangent of the final state on return.
+function UnstructuredOceans.ocn_run_loop_fwd!(model::OceanModel, d_model::OceanModel, nsteps::Int)
+    autodiff(Forward, UnstructuredOceans.ocn_run_loop_fwd!, Const, Duplicated(model, d_model),
+             Const(nsteps))
+    return nothing
+end
+
 end # module UnstructuredOceansEnzymeExt

@@ -62,6 +62,15 @@ use as an Enzyme differential argument (`Duplicated`).
 The returned `d_Prog` has the same shape as `Prog` with all fields set to zero,
 ready to be seeded by, or to receive, sensitivities during automatic
 differentiation. See the [Automatic differentiation](@ref) guide.
+
+    ocn_init_shadows(model::OceanModel) -> d_model
+
+(With Enzyme loaded.) A zero shadow of a whole [`OceanModel`](@ref), shallow-water
+or Omega multilayer: separate zero arrays for `Prog`, `Diag`, `Tend`, `dt`,
+`simTime`, `viscDel2` and every array of `physics` (the multilayer carry-over
+state, parameters and scratch), with the mesh aliased (inactive). Use it as
+the `d_model` of [`ocn_run_loop_checkpointed!`](@ref) and of forward mode
+(`ocn_run_loop_fwd!(model, d_model, nsteps)`).
 """
 function ocn_init_shadows(Prog, Diag, Tend; backend=KA.CPU())
 
