@@ -24,17 +24,29 @@ function ocn_run(config_fp, arch::AbstractArchitecture = CPU())
     physics = ocn_physics(Setup.config, Setup.mesh)
     println("Physics: ", physics)
     layered = get(physics, :layered, nothing)
+    # Omega StartType Continue/Branch/Hybrid: the rest of the Restart group and
+    # the clock come from the restart file (PrognosticVars already read the state)
+    restart = UnstructuredOceans.omega_restart_config(Setup.config)
+    readRestart = UnstructuredOceans.restart_reads(restart)
+    readRestart && UnstructuredOceans.restart_read!(Setup, Prog; layered=layered)
     if layered !== nothing
-        # Omega SplitExplicitRK2Stepper::prepareFirstStep, multilayer (cold start)
-        UnstructuredOceans.layered_init!(layered, Prog, Setup.mesh, timestep)
-    elseif integrator <: UnstructuredOceans.SplitExplicitRK2
+        # Omega SplitExplicitRK2Stepper::prepareFirstStep, multilayer
+        UnstructuredOceans.layered_init!(layered, Prog, Setup.mesh, timestep;
+                                         read_restart=readRestart)
+    elseif integrator <: UnstructuredOceans.SplitExplicitRK2 && !readRestart
         # Omega SplitExplicitRK2Stepper::initializeStateFromInput (cold start)
         UnstructuredOceans.split_explicit_init!(Prog, Setup.mesh)
     end
-    simTime = KA.zeros(backend, Float64, 1)   # seconds since start, on device
-    output_ds = io_initialize(Setup, Prog; layered=layered)
+    # seconds since the clock start (Omega SimTime - StartTime), on device
+    simTime = KA.zeros(backend, Float64, 1)
+    @allowscalar simTime[1] = UnstructuredOceans.restart_sim_time(clock)
+    initial_record = UnstructuredOceans.history_initial_record(
+        Setup.config, clock, simulationAlarm.ringTime)
+    output_ds = io_initialize(Setup, Prog; layered=layered, initial_record=initial_record)
+    writer = restart === nothing ? nothing : UnstructuredOceans.RestartWriter(restart, clock)
     ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simulationAlarm, outputAlarm;
-                 output_ds=output_ds, physics=physics, simTime=simTime)
+                 output_ds=output_ds, physics=physics, simTime=simTime, restart=writer,
+                 histories=UnstructuredOceans.extra_histories(Setup))
     io_finalize(output_ds)
 
     arch_str = arch isa GPU ? "GPU" : "CPU"

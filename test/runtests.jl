@@ -50,6 +50,18 @@ end
         include_isolated("ocn/omega_layered/test_planar.jl")
     end
 
+    # Omega-compatible restart I/O: a restarted run is bitwise identical to the
+    # continuous one (multilayer split-explicit and single-layer RK4)
+    @testset "Omega restart" begin
+        include_isolated("ocn/omega_restart/test_restart.jl")
+    end
+
+    # Omega terms for the realistic_global tasks: mesh scaling of del2/del4,
+    # Rayleigh damping, day-less time intervals
+    @testset "Omega realistic_global terms" begin
+        include_isolated("ocn/omega_global/test_global_terms.jl")
+    end
+
     if _has_gpu
         @testset "GPU Tests" begin
             include("ocn/test_GPU.jl")
@@ -64,6 +76,7 @@ end
             include_isolated("enzyme/test_Enzyme_omega_layered.jl")
             include_isolated("enzyme/test_Enzyme_omega_planar.jl")
             include_isolated("enzyme/test_Enzyme_omega_column.jl")
+            include_isolated("enzyme/test_Enzyme_omega_m5.jl")
         end
     end
 end

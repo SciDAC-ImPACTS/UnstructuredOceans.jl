@@ -90,6 +90,9 @@ function ocn_physics(Config::GlobalConfig, Mesh)
     check(on("SfcThicknessForcingTendencyEnable"), "SfcThicknessForcingTendencyEnable")
     check(on("Enable", get(O, "RayleighDamping", Dict())), "RayleighDamping")
     check(on("Enable", get(O, "Submeso", Dict())), "Submeso")
+    check((on("VelDiffTendencyEnable") || on("VelHyperDiffTendencyEnable")) &&
+          on("MeshScalingEnable", get(O, "HorzMesh", Dict())),
+          "HorzMesh.MeshScalingEnable with momentum del2/del4 (single-layer steppers)")
     if nLayers > 1
         check(on("VelocityVertAdvTendencyEnable"; default=true), "VelocityVertAdvTendencyEnable (M3)")
         check(on("ThicknessVertAdvTendencyEnable"; default=true), "ThicknessVertAdvTendencyEnable (M3)")
