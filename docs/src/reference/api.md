@@ -104,6 +104,20 @@ ocn_run_loop_checkpointed!
 ocn_loss
 OceanModel
 ocn_step!
+AbstractLoss
+SshSquared
+WeightedSum
+Misfit
+RegionTracerContent
+TimeIntegrated
+ocn_loss!
+ocn_loss_value
+ocn_checkpoint_copy
+layered_params
+layered_carry
+layered_carry_paths
+layered_param_paths
+layered_static_paths
 ```
 
 ## Input / output
