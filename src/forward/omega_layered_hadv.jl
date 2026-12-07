@@ -1,0 +1,312 @@
+# ---------------------------------------------------------------------------
+# Omega multilayer dynamics: horizontal tracer advection on the active layers
+# (Milestone 4: columns with different numbers of layers).
+# ---------------------------------------------------------------------------
+#
+# Ported from components/omega/src/ocn/TendencyTerms.h (e17561c),
+# TracerHorzAdvOnCell: the standard flux (operator() on edges and cells) and
+# the flux-corrected transport (FCTProvisionaLayerThicknesses, FCTTracerMinMax,
+# FCTHighAndLowOrderFlux, FCTFluxInOut, FCTRescaleHighOrderFlux,
+# FCTAccumulateHighOrderFlux). Edge loops run over [MinLayerEdgeBot,
+# MaxLayerEdgeTop] (empty on walls), cell loops over [MinLayerCell,
+# MaxLayerCell], the min/max over the layers active in both cells, and the
+# high-order stencil over the layers active in each stencil cell.
+#
+# On full-depth columns the FCT kernels perform the operations of the
+# Milestone 2 kernels (TracerTendency.fct_*), which the column tasks were
+# validated with. The standard (non-FCT) flux divergence follows Omega's order
+# (accumulate s F / A per layer, then add to the tendency).
+# `F` is FluxPseudoThickEdge * NormalTransportVelocity (`Diag.thicknessFlux`).
+
+@kernel function olt_std_flux_edge!(hoFlux, @Const(tr), @Const(flux), @Const(cellsOnEdge),
+                                    @Const(dvEdge), @Const(nAdv), @Const(advCells), @Const(coefs),
+                                    @Const(coefs3), @Const(mask), @Const(coef3rd),
+                                    @Const(minLEB), @Const(maxLET),
+                                    ::Val{NT}, ::Val{NV}, ::Val{MA}) where {NT, NV, MA}
+    e = @index(Global, Linear)
+    @inbounds begin
+        c1 = cellsOnEdge[1, e]; c2 = cellsOnEdge[2, e]
+        n = nAdv[e]
+        dv = dvEdge[e]
+        c3 = coef3rd[1]
+        kmin = minLEB[e]; kmax = maxLET[e]
+        for k in 1:NV
+            if k >= kmin && k <= kmax
+                f = flux[k, e]
+                m = mask[k, e]
+                sgn = copysign(1.0, f)
+                for l in 1:NT
+                    acc = dv * 0.5 * f * (1.0 - m) * (tr[l, k, c2] + tr[l, k, c1])
+                    for i in 1:MA
+                        if i <= n
+                            c = advCells[i, e]
+                            acc += (coefs[i, e] + c3 * sgn * coefs3[i, e]) * f * tr[l, k, c] * m
+                        end
+                    end
+                    hoFlux[l, k, e] = acc
+                end
+            else
+                for l in 1:NT
+                    hoFlux[l, k, e] = 0.0
+                end
+            end
+        end
+    end
+end
+
+@kernel function olt_std_flux_div!(tend, @Const(flx), @Const(nEdgesOnCell), @Const(edgesOnCell),
+                                   @Const(edgeSignOnCell), @Const(areaCell), @Const(minLEB),
+                                   @Const(maxLET), @Const(minLC), @Const(maxLC),
+                                   ::Val{NT}, ::Val{NV}, ::Val{ME}) where {NT, NV, ME}
+    c = @index(Global, Linear)
+    @inbounds begin
+        invA = 1.0 / areaCell[c]
+        nE = nEdgesOnCell[c]
+        for k in 1:NV
+            if k >= minLC[c] && k <= maxLC[c]
+                for l in 1:NT
+                    acc = 0.0
+                    for i in 1:ME
+                        if i <= nE
+                            e = edgesOnCell[i, c]
+                            if k >= minLEB[e] && k <= maxLET[e]
+                                acc += edgeSignOnCell[i, c] * flx[l, k, e] * invA
+                            end
+                        end
+                    end
+                    tend[l, k, c] += acc
+                end
+            end
+        end
+    end
+end
+
+# FCTProvisionaLayerThicknesses (HProv, HProvInv)
+@kernel function olt_hprov!(hProv, hProvInv, @Const(h), @Const(flux), @Const(nEdgesOnCell),
+                            @Const(edgesOnCell), @Const(edgeSignOnCell), @Const(dvEdge),
+                            @Const(areaCell), @Const(dt), @Const(minLC), @Const(maxLC),
+                            ::Val{NV}, ::Val{ME}) where {NV, ME}
+    c = @index(Global, Linear)
+    @inbounds begin
+        dtInvA = dt[1] / areaCell[c]
+        nE = nEdgesOnCell[c]
+        for k in 1:NV
+            if k >= minLC[c] && k <= maxLC[c]
+                hp = h[k, c]
+                for i in 1:ME
+                    e = edgesOnCell[i, c]
+                    if i <= nE && e != 0
+                        hp += dtInvA * dvEdge[e] * edgeSignOnCell[i, c] * flux[k, e]
+                    end
+                end
+                hProv[k, c] = hp
+                hProvInv[k, c] = 1.0 / hp
+            end
+        end
+    end
+end
+
+# FCTTracerCurFill + FCTTracerMinMax
+@kernel function olt_minmax!(tmin, tmax, @Const(tr), @Const(nEdgesOnCell), @Const(cellsOnCell),
+                             @Const(minLC), @Const(maxLC), ::Val{NT}, ::Val{NV},
+                             ::Val{ME}) where {NT, NV, ME}
+    c = @index(Global, Linear)
+    @inbounds begin
+        nE = nEdgesOnCell[c]
+        kmin = minLC[c]; kmax = maxLC[c]
+        for k in 1:NV, l in 1:NT
+            if k >= kmin && k <= kmax
+                lo = tr[l, k, c]
+                hi = lo
+                for i in 1:ME
+                    cc = cellsOnCell[i, c]
+                    if i <= nE && cc != 0
+                        if k >= minLC[cc] && k <= maxLC[cc]
+                            hi = max(hi, tr[l, k, cc])
+                            lo = min(lo, tr[l, k, cc])
+                        end
+                    end
+                end
+                tmin[l, k, c] = lo
+                tmax[l, k, c] = hi
+            end
+        end
+    end
+end
+
+# FCTHighAndLowOrderFlux
+@kernel function olt_fct_edge_flux!(hi, lo, @Const(tr), @Const(flux), @Const(cellsOnEdge),
+                                    @Const(dvEdge), @Const(nAdv), @Const(advCells),
+                                    @Const(coefs), @Const(coefs3), @Const(mask), @Const(coef3rd),
+                                    @Const(minLEB), @Const(maxLET), @Const(minLC), @Const(maxLC),
+                                    ::Val{NT}, ::Val{NV}, ::Val{MA}) where {NT, NV, MA}
+    e = @index(Global, Linear)
+    @inbounds begin
+        c1 = cellsOnEdge[1, e]; c2 = cellsOnEdge[2, e]
+        n = nAdv[e]
+        dv = dvEdge[e]
+        c3 = coef3rd[1]
+        kmin = minLEB[e]; kmax = maxLET[e]
+        for k in 1:NV
+            if k >= kmin && k <= kmax
+                f = flux[k, e]
+                m = mask[k, e]
+                sgn = copysign(1.0, f)
+                for l in 1:NT
+                    acc = 0.0
+                    for i in 1:MA
+                        if i <= n
+                            c = advCells[i, e]
+                            if k >= minLC[c] && k <= maxLC[c]
+                                acc += f * (coefs[i, e] + c3 * coefs3[i, e] * sgn) * tr[l, k, c] * m
+                            end
+                        end
+                    end
+                    low = dv * (max(0.0, f) * tr[l, k, c1] + min(0.0, f) * tr[l, k, c2])
+                    acc += (1.0 - m) * (dv * 0.5) * f * (tr[l, k, c1] + tr[l, k, c2])
+                    lo[l, k, e] = low
+                    hi[l, k, e] = acc - low
+                end
+            else
+                for l in 1:NT
+                    lo[l, k, e] = 0.0
+                    hi[l, k, e] = 0.0
+                end
+            end
+        end
+    end
+end
+
+# FCTFluxInOut
+@kernel function olt_fct_in_out!(work, flxIn, flxOut, @Const(tr), @Const(h), @Const(hProvInv),
+                                 @Const(lo), @Const(hi), @Const(tmin), @Const(tmax),
+                                 @Const(nEdgesOnCell), @Const(edgesOnCell), @Const(edgeSignOnCell),
+                                 @Const(areaCell), @Const(dt), @Const(minLEB), @Const(maxLET),
+                                 @Const(minLC), @Const(maxLC), ::Val{NT}, ::Val{NV},
+                                 ::Val{ME}) where {NT, NV, ME}
+    c = @index(Global, Linear)
+    @inbounds begin
+        invA = 1.0 / areaCell[c]
+        nE = nEdgesOnCell[c]
+        dtv = dt[1]
+        for k in 1:NV, l in 1:NT
+            if k >= minLC[c] && k <= maxLC[c]
+                wt = 0.0
+                fin = 0.0
+                fout = 0.0
+                for i in 1:ME
+                    if i <= nE
+                        e = edgesOnCell[i, c]
+                        if k >= minLEB[e] && k <= maxLET[e]
+                            sf = edgeSignOnCell[i, c] * invA
+                            wt += sf * lo[l, k, e]
+                            fout += min(0.0, sf * hi[l, k, e])
+                            fin += max(0.0, sf * hi[l, k, e])
+                        end
+                    end
+                end
+                hpi = hProvInv[k, c]
+                tUp = (tr[l, k, c] * h[k, c] + dtv * wt) * hpi
+                tMinNew = tUp + dtv * fout * hpi
+                tMaxNew = tUp + dtv * fin * hpi
+                sIn = (tmax[l, k, c] - tUp) / (tMaxNew - tUp + TracerTendency.FCT_EPS)
+                sOut = (tUp - tmin[l, k, c]) / (tUp - tMinNew + TracerTendency.FCT_EPS)
+                work[l, k, c] = wt
+                flxIn[l, k, c] = min(1.0, max(0.0, sIn))
+                flxOut[l, k, c] = min(1.0, max(0.0, sOut))
+            end
+        end
+    end
+end
+
+# FCTRescaleHighOrderFlux
+@kernel function olt_fct_rescale!(hi, @Const(flxIn), @Const(flxOut), @Const(cellsOnEdge),
+                                  @Const(minLEB), @Const(maxLET), ::Val{NT}, ::Val{NV}) where {NT, NV}
+    e = @index(Global, Linear)
+    @inbounds begin
+        c1 = cellsOnEdge[1, e]; c2 = cellsOnEdge[2, e]
+        for k in 1:NV, l in 1:NT
+            if k >= minLEB[e] && k <= maxLET[e]
+                f = hi[l, k, e]
+                hi[l, k, e] = max(0.0, f) * min(flxOut[l, k, c1], flxIn[l, k, c2]) +
+                              min(0.0, f) * min(flxIn[l, k, c1], flxOut[l, k, c2])
+            end
+        end
+    end
+end
+
+# FCTAccumulateHighOrderFlux
+@kernel function olt_fct_accumulate!(tend, work, @Const(hi), @Const(nEdgesOnCell),
+                                     @Const(edgesOnCell), @Const(edgeSignOnCell), @Const(areaCell),
+                                     @Const(minLEB), @Const(maxLET), @Const(minLC), @Const(maxLC),
+                                     ::Val{NT}, ::Val{NV}, ::Val{ME}) where {NT, NV, ME}
+    c = @index(Global, Linear)
+    @inbounds begin
+        invA = 1.0 / areaCell[c]
+        nE = nEdgesOnCell[c]
+        for k in 1:NV, l in 1:NT
+            if k >= minLC[c] && k <= maxLC[c]
+                wt = work[l, k, c]
+                for i in 1:ME
+                    if i <= nE
+                        e = edgesOnCell[i, c]
+                        if k >= minLEB[e] && k <= maxLET[e]
+                            wt += invA * edgeSignOnCell[i, c] * hi[l, k, e]
+                        end
+                    end
+                end
+                work[l, k, c] = wt
+                tend[l, k, c] += wt
+            end
+        end
+    end
+end
+
+"""
+    layered_tracer_hadv!(L, Tend, tr, h, Diag, Mesh, dt)
+
+Tendencies::computeTracerTendenciesOnly, horizontal advection part
+(TracerHorzAdvOnCell, standard or FCT per the options) on the active layers.
+"""
+function layered_tracer_hadv!(L, Tend, tr, h, Diag, Mesh, dt; nthreads=DEFAULT_NTHREADS)
+    o = layered_options(L); a = L.a
+    o.trHAdv === :none && return nothing
+    tend = Tend.tendTracers
+    backend = KA.get_backend(tend)
+    S = Tend.tracerScratch
+    T = Mesh.Transport
+    C = Mesh.HorzMesh.PrimaryCells; E = Mesh.HorzMesh.Edges
+    nC, nE = C.nCells, E.nEdges
+    VNT = Val(size(tend, 1)); VNV = Val(Mesh.VertMesh.nVertLevels)
+    VME = Val(size(C.edgesOnCell, 1)); VMA = Val(size(T.advCellsForEdge, 1))
+    F = Diag.thicknessFlux
+    if o.trHAdv === :std
+        olt_std_flux_edge!(backend, nthreads)(S.hoFlux, tr, F, E.cellsOnEdge, E.dvEdge,
+                                              T.nAdvCellsForEdge, T.advCellsForEdge, T.advCoefs,
+                                              T.advCoefs3rd, T.advMaskHighOrder, T.coef3rd,
+                                              a.minLEB, a.maxLET, VNT, VNV, VMA, ndrange=nE)
+        olt_std_flux_div!(backend, nthreads)(tend, S.hoFlux, C.nEdgesOnCell, C.edgesOnCell,
+                                             C.edgeSignOnCell, C.areaCell, a.minLEB, a.maxLET,
+                                             a.minLC, a.maxLC, VNT, VNV, VME, ndrange=nC)
+        return nothing
+    end
+    olt_hprov!(backend, nthreads)(S.hProv, S.hProvInv, h, F, C.nEdgesOnCell, C.edgesOnCell,
+                                  C.edgeSignOnCell, E.dvEdge, C.areaCell, dt, a.minLC, a.maxLC,
+                                  VNV, VME, ndrange=nC)
+    olt_minmax!(backend, nthreads)(S.tracerMin, S.tracerMax, tr, C.nEdgesOnCell, C.cellsOnCell,
+                                   a.minLC, a.maxLC, VNT, VNV, VME, ndrange=nC)
+    olt_fct_edge_flux!(backend, nthreads)(S.hoFlux, S.loFlux, tr, F, E.cellsOnEdge, E.dvEdge,
+                                          T.nAdvCellsForEdge, T.advCellsForEdge, T.advCoefs,
+                                          T.advCoefs3rd, T.advMaskHighOrder, T.coef3rd, a.minLEB,
+                                          a.maxLET, a.minLC, a.maxLC, VNT, VNV, VMA, ndrange=nE)
+    olt_fct_in_out!(backend, nthreads)(S.work, S.flxIn, S.flxOut, tr, h, S.hProvInv, S.loFlux,
+                                       S.hoFlux, S.tracerMin, S.tracerMax, C.nEdgesOnCell,
+                                       C.edgesOnCell, C.edgeSignOnCell, C.areaCell, dt, a.minLEB,
+                                       a.maxLET, a.minLC, a.maxLC, VNT, VNV, VME, ndrange=nC)
+    olt_fct_rescale!(backend, nthreads)(S.hoFlux, S.flxIn, S.flxOut, E.cellsOnEdge, a.minLEB,
+                                        a.maxLET, VNT, VNV, ndrange=nE)
+    olt_fct_accumulate!(backend, nthreads)(tend, S.work, S.hoFlux, C.nEdgesOnCell, C.edgesOnCell,
+                                           C.edgeSignOnCell, C.areaCell, a.minLEB, a.maxLET,
+                                           a.minLC, a.maxLC, VNT, VNV, VME, ndrange=nC)
+    return nothing
+end

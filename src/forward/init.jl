@@ -131,7 +131,10 @@ function ocn_setup_mesh(Config::GlobalConfig; backend=KA.CPU())
     # vertical coordinate: Omega reads it from its own stream (InitialVertCoord)
     vert_fp = config_has(Config.streams, "vert_coord") ?
         config_get(config_get(Config.streams, "vert_coord"), "filename_template") : mesh_fp
-    v_mesh = VerticalMesh(vert_fp, h_mesh; backend=backend)
+    # columns with different numbers of active layers are allowed only for the
+    # Omega multilayer dynamics, whose kernels use per-column layer ranges
+    v_mesh = VerticalMesh(vert_fp, h_mesh; backend=backend,
+                          partial_cells=n -> omega_layered_config(Config, n))
 
     # wind-stress forcing gate: config_use_bulk_wind_stress in the forcing section
     # (default on for backwards compatibility with configs that omit it).

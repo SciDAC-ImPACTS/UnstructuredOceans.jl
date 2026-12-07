@@ -254,7 +254,12 @@ function ocn_timestep(dt,
                       prescribeVelocity=PrescribeNone,
                       viscDel2=nothing,
                       simTime=nothing,
+                      layered=nothing,
                       nthreads=DEFAULT_NTHREADS)
+    # Omega multilayer dynamics (forward/omega_layered_unsplit.jl)
+    layered === nothing ||
+        return layered_step!(layered, dt, Prog, Diag, Tend, Mesh, RungeKutta4;
+                             viscDel2=viscDel2, simTime=simTime, nthreads=nthreads)
     backend = KernelAbstractions.get_backend(Prog.ssh[end])
 
     advance_time_levels!(Prog; nthreads=nthreads)
@@ -557,7 +562,12 @@ function ocn_timestep(timestep,
                       thicknessFlux::Val=Val(true),
                       viscDel2=nothing,
                       simTime=nothing,
+                      layered=nothing,
                       nthreads=DEFAULT_NTHREADS)
+    # Omega multilayer dynamics (forward/omega_layered_unsplit.jl)
+    layered === nothing ||
+        return layered_step!(layered, timestep, Prog, Diag, Tend, Mesh, ForwardBackward;
+                             viscDel2=viscDel2, simTime=simTime, nthreads=nthreads)
     backend = KernelAbstractions.get_backend(Prog.ssh[end])
     advance_time_levels!(Prog; nthreads=nthreads)
     @unpack ssh, normalVelocity, layerThickness = Prog
