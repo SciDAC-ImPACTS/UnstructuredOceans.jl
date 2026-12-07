@@ -259,15 +259,21 @@ end
     end
 end
 
+# The six mesh arrays come in one tuple `meshc = (nEdgesOnCell, edgesOnCell,
+# cellsOnCell, areaCell, dcEdge, dvEdge)`: with them as separate arguments the
+# kernel had 31, and the reverse-mode GPU kernel (KernelAbstractions' `gpu_rev`
+# calling Enzyme's adjoint thunk with the context and the tape as well) splats
+# 33 values, above Julia's `max_tuple_splat = 32`; the splat is then not inferred
+# and the CUDA compile fails (InvalidIRError: jl_f__apply_iterate). Keep kernels
+# well below 30 arguments.
 @kernel function osbl_search_kernel!(osbl, osblIdx, riBulk, riShear, vt2, bJump,
                                      rho, u, vt, uStar, b0,
                                      bvf, iceFrac, lfac, zInt,
-                                     zMid, ssh, nEdgesOnCell,
-                                     edgesOnCell, cellsOnCell, areaCell,
-                                     dcEdge, dvEdge, minLC, maxLC,
+                                     zMid, ssh, meshc, minLC, maxLC,
                                      minLEB, maxLET, P,
                                      ::Val{N}, ::Val{ME}, ::Val{Full}) where {N, ME, Full}
     c = @index(Global, Linear)
+    nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge = meshc
     @inbounds begin
         UStar = uStar[c]
         BuoyFlux = b0[c]
@@ -681,8 +687,7 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
                                               VN, ndrange=nC)
     osbl_search_kernel!(backend, nthreads)(K.osbl, K.osblIdx, K.riBulk, K.riShear, K.vt2, K.bJump,
                                            K.rho, u, vt, K.uStar, K.b0, bvf, K.iceFrac, K.lfac,
-                                           zInt, zMid, ssh, nEdgesOnCell, edgesOnCell,
-                                           cellsOnCell, areaCell, dcEdge, dvEdge, minLC, maxLC,
+                                           zInt, zMid, ssh, mesh, minLC, maxLC,
                                            minLEB, maxLET, P, VN, VME, Val(full_ri_profile),
                                            ndrange=nC)
     if smoothing
