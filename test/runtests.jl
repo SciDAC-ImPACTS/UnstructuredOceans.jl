@@ -37,6 +37,12 @@ end
         include_isolated("ocn/omega_m3/runtests_m3.jl")
     end
 
+    # Omega multilayer split-explicit dynamics (Polaris ocean/column inputs)
+    # against real Omega output, and the errors on unported switches
+    @testset "Omega multilayer dynamics" begin
+        include_isolated("ocn/omega_layered/test_layered.jl")
+    end
+
     if _has_gpu
         @testset "GPU Tests" begin
             include("ocn/test_GPU.jl")
@@ -48,6 +54,7 @@ end
             include_isolated("enzyme/test_Enzyme_omega_terms.jl")
             include_isolated("enzyme/test_Enzyme_split_explicit.jl")
             include_isolated("enzyme/test_Enzyme_tracers.jl")
+            include_isolated("enzyme/test_Enzyme_omega_layered.jl")
         end
     end
 end
