@@ -23,12 +23,22 @@ using Enzyme
 using Checkpointing         # for reverse mode
 ```
 
-On a GPU, raise the in-kernel malloc heap once before differentiating (see
+On a GPU, reverse mode keeps its tape in the in-kernel malloc heap.
+[`ocn_run_loop_checkpointed!`](@ref) raises it to at least 4 GiB
+([`AD_DEVICE_HEAP_BYTES`](@ref)) itself; CUDA only lets the heap grow before the
+first kernel that uses `malloc` is loaded, so if you differentiate in another way, or
+need a larger heap, set it once at the start of the program (see
 [Choose a compute backend](@ref)):
 
 ```julia
-set_ad_device_heap!(arch)
+set_ad_device_heap!(arch)                     # 4 GiB; or set_ad_device_heap!(arch; bytes = ...)
 ```
+
+The model's kernels take no `@Const` arguments on purpose: on CUDA, the Enzyme rule
+for KernelAbstractions kernels does not tape the values read from an `@Const`
+argument and reloads them in the reverse kernel, which gives wrong gradients when a
+later launch overwrote the array (see the comment in `ext/UnstructuredOceansEnzymeExt.jl`).
+Don't add `@Const` to new kernels.
 
 ## Forward mode: sensitivity to viscosity
 

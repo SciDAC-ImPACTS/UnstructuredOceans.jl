@@ -188,7 +188,7 @@ end
 # ---------------------------------------------------------------------------
 # Potential density, surface forcing, Langmuir factor
 # ---------------------------------------------------------------------------
-@kernel function pot_density_kernel!(rho, @Const(svDisp), @Const(minLC), @Const(maxLC),
+@kernel function pot_density_kernel!(rho, svDisp, minLC, maxLC,
                                      ::Val{N}) where {N}
     c = @index(Global, Linear)
     @inbounds for k in 1:N
@@ -198,16 +198,16 @@ end
     end
 end
 
-@kernel function ref_pressure_kernel!(refP, @Const(sfcP), ::Val{N}) where {N}
+@kernel function ref_pressure_kernel!(refP, sfcP, ::Val{N}) where {N}
     c = @index(Global, Linear)
     @inbounds for k in 1:N
         refP[k, c] = sfcP[c]
     end
 end
 
-@kernel function kpp_sfc_forcing_kernel!(uStar, b0, @Const(stressZ), @Const(stressM), @Const(F),
-                                         @Const(Ct), @Const(Sa), @Const(pMid), @Const(sv),
-                                         @Const(eosCoeffs), @Const(minLC), code,
+@kernel function kpp_sfc_forcing_kernel!(uStar, b0, stressZ, stressM, F,
+                                         Ct, Sa, pMid, sv,
+                                         eosCoeffs, minLC, code,
                                          ::Val{N}, ::Val{UseTr}) where {N, UseTr}
     c = @index(Global, Linear)
     @inbounds begin
@@ -233,8 +233,8 @@ end
     end
 end
 
-@kernel function langmuir_kernel!(lfac, @Const(iceFrac), @Const(uStar), @Const(wind),
-                                  @Const(P), ::Val{Use}) where {Use}
+@kernel function langmuir_kernel!(lfac, iceFrac, uStar, wind,
+                                  P, ::Val{Use}) where {Use}
     c = @index(Global, Linear)
     @inbounds if Use && iceFrac[c] < P[3]
         lfac[c] = langmuir_enhancement(wind[c], uStar[c], 50.0)
@@ -246,7 +246,7 @@ end
 # ---------------------------------------------------------------------------
 # Stage 1: OSBL depth
 # ---------------------------------------------------------------------------
-@kernel function osbl_diag_init_kernel!(riBulk, riShear, vt2, bJump, @Const(minLC), @Const(maxLC),
+@kernel function osbl_diag_init_kernel!(riBulk, riShear, vt2, bJump, minLC, maxLC,
                                         ::Val{N}) where {N}
     c = @index(Global, Linear)
     @inbounds for k in 1:N+1
@@ -260,12 +260,12 @@ end
 end
 
 @kernel function osbl_search_kernel!(osbl, osblIdx, riBulk, riShear, vt2, bJump,
-                                     @Const(rho), @Const(u), @Const(vt), @Const(uStar), @Const(b0),
-                                     @Const(bvf), @Const(iceFrac), @Const(lfac), @Const(zInt),
-                                     @Const(zMid), @Const(ssh), @Const(nEdgesOnCell),
-                                     @Const(edgesOnCell), @Const(cellsOnCell), @Const(areaCell),
-                                     @Const(dcEdge), @Const(dvEdge), @Const(minLC), @Const(maxLC),
-                                     @Const(minLEB), @Const(maxLET), @Const(P),
+                                     rho, u, vt, uStar, b0,
+                                     bvf, iceFrac, lfac, zInt,
+                                     zMid, ssh, nEdgesOnCell,
+                                     edgesOnCell, cellsOnCell, areaCell,
+                                     dcEdge, dvEdge, minLC, maxLC,
+                                     minLEB, maxLET, P,
                                      ::Val{N}, ::Val{ME}, ::Val{Full}) where {N, ME, Full}
     c = @index(Global, Linear)
     @inbounds begin
@@ -497,8 +497,8 @@ end
     end
 end
 
-@kernel function osbl_smooth_kernel!(smooth, @Const(osbl), @Const(nEdgesOnCell), @Const(cellsOnCell),
-                                     @Const(areaCell), ::Val{ME}) where {ME}
+@kernel function osbl_smooth_kernel!(smooth, osbl, nEdgesOnCell, cellsOnCell,
+                                     areaCell, ::Val{ME}) where {ME}
     c = @index(Global, Linear)
     @inbounds begin
         nC = length(osbl)
@@ -525,8 +525,8 @@ end
     end
 end
 
-@kernel function osbl_commit_kernel!(osbl, osblIdx, @Const(smooth), @Const(zInt), @Const(zMid),
-                                     @Const(ssh), @Const(minLC), @Const(maxLC), ::Val{N}) where {N}
+@kernel function osbl_commit_kernel!(osbl, osblIdx, smooth, zInt, zMid,
+                                     ssh, minLC, maxLC, ::Val{N}) where {N}
     c = @index(Global, Linear)
     @inbounds begin
         KMin = Int(minLC[c]); KMax = Int(maxLC[c])
@@ -544,10 +544,10 @@ end
 # ---------------------------------------------------------------------------
 # Stage 2: mixing coefficients
 # ---------------------------------------------------------------------------
-@kernel function coeffs_kernel!(diff, visc, nonLocal, wTurb, @Const(osbl), @Const(osblIdx),
-                                @Const(uStar), @Const(b0), @Const(lfac), @Const(intDiff),
-                                @Const(intVisc), @Const(zInt), @Const(zMid), @Const(ssh),
-                                @Const(minLC), @Const(maxLC), @Const(P), ::Val{N},
+@kernel function coeffs_kernel!(diff, visc, nonLocal, wTurb, osbl, osblIdx,
+                                uStar, b0, lfac, intDiff,
+                                intVisc, zInt, zMid, ssh,
+                                minLC, maxLC, P, ::Val{N},
                                 ::Val{UseInt}, ::Val{Match}, ::Val{Enh}) where {N, UseInt, Match, Enh}
     c = @index(Global, Linear)
     @inbounds begin
@@ -703,9 +703,9 @@ end
 # VertMix::computeVertMix with KPP
 # ---------------------------------------------------------------------------
 @kernel function vert_mix_coeff_kpp_kernel!(VertDiff, VertVisc, intDiff, intVisc,
-                                            @Const(RiSmoothed), @Const(BVF), @Const(kppDiff),
-                                            @Const(kppVisc), @Const(osblIdx), @Const(minLC),
-                                            @Const(maxLC), @Const(params), ::Val{N},
+                                            RiSmoothed, BVF, kppDiff,
+                                            kppVisc, osblIdx, minLC,
+                                            maxLC, params, ::Val{N},
                                             ::Val{Shear}, ::Val{Conv},
                                             ::Val{Match}) where {N, Shear, Conv, Match}
     c = @index(Global, Linear)
@@ -790,8 +790,8 @@ end
 # ---------------------------------------------------------------------------
 # KPPNonLocalTracerFluxOnCell
 # ---------------------------------------------------------------------------
-@kernel function nonlocal_kernel!(tend, @Const(sfcTrFlux), @Const(nonLocal), @Const(minLC),
-                                  @Const(maxLC), ::Val{NT}, ::Val{N}) where {NT, N}
+@kernel function nonlocal_kernel!(tend, sfcTrFlux, nonLocal, minLC,
+                                  maxLC, ::Val{NT}, ::Val{N}) where {NT, N}
     c = @index(Global, Linear)
     @inbounds for l in 1:NT
         for k in 1:N

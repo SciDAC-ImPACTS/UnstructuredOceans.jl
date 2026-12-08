@@ -387,7 +387,7 @@ function ocn_timestep(dt,
 end
 
 # Omega TimeStepper::weightTracers: acc = φ h
-@kernel function tracer_weight!(acc, @Const(tr), @Const(h), ::Val{NT}) where {NT}
+@kernel function tracer_weight!(acc, tr, h, ::Val{NT}) where {NT}
     j, k = @index(Global, NTuple)
     @inbounds for l in 1:NT
         acc[l, k, j] = tr[l, k, j] * h[k, j]
@@ -395,7 +395,7 @@ end
 end
 
 # Omega TimeStepper::updateTracersByTend: φ* = (φ^n h^n + A dt R) / h*
-@kernel function tracer_substep!(out, @Const(tr), @Const(h0), @Const(h1), @Const(tend), @Const(dt),
+@kernel function tracer_substep!(out, tr, h0, h1, tend, dt,
                                  ::Val{A}, ::Val{NT}) where {A, NT}
     j, k = @index(Global, NTuple)
     @inbounds for l in 1:NT
@@ -404,7 +404,7 @@ end
 end
 
 # Omega TimeStepper::accumulateTracersUpdate
-@kernel function tracer_accumulate!(acc, @Const(tend), @Const(dt), ::Val{B}, ::Val{NT}) where {B, NT}
+@kernel function tracer_accumulate!(acc, tend, dt, ::Val{B}, ::Val{NT}) where {B, NT}
     j, k = @index(Global, NTuple)
     @inbounds for l in 1:NT
         acc[l, k, j] = acc[l, k, j] + B * dt[1] * tend[l, k, j]
@@ -412,7 +412,7 @@ end
 end
 
 # Omega TimeStepper::finalizeTracersUpdate: φ^{n+1} = acc / h^{n+1}
-@kernel function tracer_finalize!(out, @Const(acc), @Const(h), ::Val{NT}) where {NT}
+@kernel function tracer_finalize!(out, acc, h, ::Val{NT}) where {NT}
     j, k = @index(Global, NTuple)
     @inbounds for l in 1:NT
         out[l, k, j] = acc[l, k, j] / h[k, j]
@@ -662,7 +662,7 @@ function ocn_timestep(timestep,
     advance_sim_time!(simTime, timestep, backend)
 end
 
-@kernel function unsplit_extrapolate!(uS, @Const(uN), arrayLength)
+@kernel function unsplit_extrapolate!(uS, uN, arrayLength)
     j, k = @index(Global, NTuple)
     if j < arrayLength + 1
         @inbounds uS[k, j] = 2.0 * uS[k, j] - uN[k, j]

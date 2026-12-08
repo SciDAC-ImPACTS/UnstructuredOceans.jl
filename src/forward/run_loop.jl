@@ -302,8 +302,10 @@ call. If `model` and `d_model` carry distinct `viscDel2` arrays (see
 otherwise a copy of the mesh viscosity with a discarded zero shadow is used.
 
 This is a function stub; the method is provided by the `UnstructuredOceansCheckpointingExt`
-extension (requires `Checkpointing` and `Enzyme` loaded alongside `UnstructuredOceans`). Before
-differentiating on a GPU, raise the in-kernel malloc heap with
-[`set_ad_device_heap!`](@ref). See the [Automatic differentiation](@ref) guide.
+extension (requires `Checkpointing` and `Enzyme` loaded alongside `UnstructuredOceans`). It
+raises the GPU in-kernel malloc heap to at least [`AD_DEVICE_HEAP_BYTES`](@ref) with
+[`ensure_ad_device_heap!`](@ref) before differentiating; for larger tapes call
+[`set_ad_device_heap!`](@ref) with more bytes at the start of the program. See the
+[Automatic differentiation](@ref) guide.
 """
 function ocn_run_loop_checkpointed! end

@@ -23,6 +23,9 @@ architecture
 array_type
 on_architecture
 set_ad_device_heap!
+ensure_ad_device_heap!
+ad_device_heap
+AD_DEVICE_HEAP_BYTES
 DEFAULT_NTHREADS
 ```
 

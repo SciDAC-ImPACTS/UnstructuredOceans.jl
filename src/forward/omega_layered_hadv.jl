@@ -18,10 +18,10 @@
 # (accumulate s F / A per layer, then add to the tendency).
 # `F` is FluxPseudoThickEdge * NormalTransportVelocity (`Diag.thicknessFlux`).
 
-@kernel function olt_std_flux_edge!(hoFlux, @Const(tr), @Const(flux), @Const(cellsOnEdge),
-                                    @Const(dvEdge), @Const(nAdv), @Const(advCells), @Const(coefs),
-                                    @Const(coefs3), @Const(mask), @Const(coef3rd),
-                                    @Const(minLEB), @Const(maxLET),
+@kernel function olt_std_flux_edge!(hoFlux, tr, flux, cellsOnEdge,
+                                    dvEdge, nAdv, advCells, coefs,
+                                    coefs3, mask, coef3rd,
+                                    minLEB, maxLET,
                                     ::Val{NT}, ::Val{NV}, ::Val{MA}) where {NT, NV, MA}
     e = @index(Global, Linear)
     @inbounds begin
@@ -54,9 +54,9 @@
     end
 end
 
-@kernel function olt_std_flux_div!(tend, @Const(flx), @Const(nEdgesOnCell), @Const(edgesOnCell),
-                                   @Const(edgeSignOnCell), @Const(areaCell), @Const(minLEB),
-                                   @Const(maxLET), @Const(minLC), @Const(maxLC),
+@kernel function olt_std_flux_div!(tend, flx, nEdgesOnCell, edgesOnCell,
+                                   edgeSignOnCell, areaCell, minLEB,
+                                   maxLET, minLC, maxLC,
                                    ::Val{NT}, ::Val{NV}, ::Val{ME}) where {NT, NV, ME}
     c = @index(Global, Linear)
     @inbounds begin
@@ -82,9 +82,9 @@ end
 end
 
 # FCTProvisionaLayerThicknesses (HProv, HProvInv)
-@kernel function olt_hprov!(hProv, hProvInv, @Const(h), @Const(flux), @Const(nEdgesOnCell),
-                            @Const(edgesOnCell), @Const(edgeSignOnCell), @Const(dvEdge),
-                            @Const(areaCell), @Const(dt), @Const(minLC), @Const(maxLC),
+@kernel function olt_hprov!(hProv, hProvInv, h, flux, nEdgesOnCell,
+                            edgesOnCell, edgeSignOnCell, dvEdge,
+                            areaCell, dt, minLC, maxLC,
                             ::Val{NV}, ::Val{ME}) where {NV, ME}
     c = @index(Global, Linear)
     @inbounds begin
@@ -107,8 +107,8 @@ end
 end
 
 # FCTTracerCurFill + FCTTracerMinMax
-@kernel function olt_minmax!(tmin, tmax, @Const(tr), @Const(nEdgesOnCell), @Const(cellsOnCell),
-                             @Const(minLC), @Const(maxLC), ::Val{NT}, ::Val{NV},
+@kernel function olt_minmax!(tmin, tmax, tr, nEdgesOnCell, cellsOnCell,
+                             minLC, maxLC, ::Val{NT}, ::Val{NV},
                              ::Val{ME}) where {NT, NV, ME}
     c = @index(Global, Linear)
     @inbounds begin
@@ -135,10 +135,10 @@ end
 end
 
 # FCTHighAndLowOrderFlux
-@kernel function olt_fct_edge_flux!(hi, lo, @Const(tr), @Const(flux), @Const(cellsOnEdge),
-                                    @Const(dvEdge), @Const(nAdv), @Const(advCells),
-                                    @Const(coefs), @Const(coefs3), @Const(mask), @Const(coef3rd),
-                                    @Const(minLEB), @Const(maxLET), @Const(minLC), @Const(maxLC),
+@kernel function olt_fct_edge_flux!(hi, lo, tr, flux, cellsOnEdge,
+                                    dvEdge, nAdv, advCells,
+                                    coefs, coefs3, mask, coef3rd,
+                                    minLEB, maxLET, minLC, maxLC,
                                     ::Val{NT}, ::Val{NV}, ::Val{MA}) where {NT, NV, MA}
     e = @index(Global, Linear)
     @inbounds begin
@@ -178,11 +178,11 @@ end
 end
 
 # FCTFluxInOut
-@kernel function olt_fct_in_out!(work, flxIn, flxOut, @Const(tr), @Const(h), @Const(hProvInv),
-                                 @Const(lo), @Const(hi), @Const(tmin), @Const(tmax),
-                                 @Const(nEdgesOnCell), @Const(edgesOnCell), @Const(edgeSignOnCell),
-                                 @Const(areaCell), @Const(dt), @Const(minLEB), @Const(maxLET),
-                                 @Const(minLC), @Const(maxLC), ::Val{NT}, ::Val{NV},
+@kernel function olt_fct_in_out!(work, flxIn, flxOut, tr, h, hProvInv,
+                                 lo, hi, tmin, tmax,
+                                 nEdgesOnCell, edgesOnCell, edgeSignOnCell,
+                                 areaCell, dt, minLEB, maxLET,
+                                 minLC, maxLC, ::Val{NT}, ::Val{NV},
                                  ::Val{ME}) where {NT, NV, ME}
     c = @index(Global, Linear)
     @inbounds begin
@@ -220,8 +220,8 @@ end
 end
 
 # FCTRescaleHighOrderFlux
-@kernel function olt_fct_rescale!(hi, @Const(flxIn), @Const(flxOut), @Const(cellsOnEdge),
-                                  @Const(minLEB), @Const(maxLET), ::Val{NT}, ::Val{NV}) where {NT, NV}
+@kernel function olt_fct_rescale!(hi, flxIn, flxOut, cellsOnEdge,
+                                  minLEB, maxLET, ::Val{NT}, ::Val{NV}) where {NT, NV}
     e = @index(Global, Linear)
     @inbounds begin
         c1 = cellsOnEdge[1, e]; c2 = cellsOnEdge[2, e]
@@ -236,9 +236,9 @@ end
 end
 
 # FCTAccumulateHighOrderFlux
-@kernel function olt_fct_accumulate!(tend, work, @Const(hi), @Const(nEdgesOnCell),
-                                     @Const(edgesOnCell), @Const(edgeSignOnCell), @Const(areaCell),
-                                     @Const(minLEB), @Const(maxLET), @Const(minLC), @Const(maxLC),
+@kernel function olt_fct_accumulate!(tend, work, hi, nEdgesOnCell,
+                                     edgesOnCell, edgeSignOnCell, areaCell,
+                                     minLEB, maxLET, minLC, maxLC,
                                      ::Val{NT}, ::Val{NV}, ::Val{ME}) where {NT, NV, ME}
     c = @index(Global, Linear)
     @inbounds begin

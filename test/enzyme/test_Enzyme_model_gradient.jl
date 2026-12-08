@@ -40,7 +40,7 @@ end
     backends = CUDA.functional() ? [KA.CPU(), CUDABackend()] : [KA.CPU()]
     for backend in backends
         @info "whole-model gradient" backend
-        set_ad_device_heap!(backend; bytes = 2 * 1024^3)
+        set_ad_device_heap!(backend)   # AD_DEVICE_HEAP_BYTES (4 GiB)
 
         Setup, Diag, Tend, Prog = cd(CASE_DIR) do
             ocn_init("config.yml"; backend)

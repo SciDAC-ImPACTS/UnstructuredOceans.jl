@@ -89,8 +89,8 @@ end
 # ---------------------------------------------------------------------------
 # Tangential velocity (TangentialReconOnEdge)
 # ---------------------------------------------------------------------------
-@kernel function tangential_kernel!(Vt, @Const(U), @Const(nEdgesOnEdge), @Const(edgesOnEdge),
-                                    @Const(weightsOnEdge), ::Val{N}, ::Val{ME}) where {N, ME}
+@kernel function tangential_kernel!(Vt, U, nEdgesOnEdge, edgesOnEdge,
+                                    weightsOnEdge, ::Val{N}, ::Val{ME}) where {N, ME}
     iEdge = @index(Global, Linear)
     @inbounds for k in 1:N
         acc = zero(eltype(Vt))
@@ -119,12 +119,12 @@ end
 # ---------------------------------------------------------------------------
 # Gradient Richardson number (GradRichardsonNum)
 # ---------------------------------------------------------------------------
-@kernel function grad_richardson_kernel!(Ri, @Const(U), @Const(Vt), @Const(BVF),
-                                         @Const(GeomZMid), @Const(nEdgesOnCell),
-                                         @Const(edgesOnCell), @Const(cellsOnCell),
-                                         @Const(dcEdge), @Const(dvEdge),
-                                         @Const(maxLayerEdgeTop), @Const(minLayerCell),
-                                         @Const(maxLayerCell), @Const(params),
+@kernel function grad_richardson_kernel!(Ri, U, Vt, BVF,
+                                         GeomZMid, nEdgesOnCell,
+                                         edgesOnCell, cellsOnCell,
+                                         dcEdge, dvEdge,
+                                         maxLayerEdgeTop, minLayerCell,
+                                         maxLayerCell, params,
                                          ::Val{N}, ::Val{ME}) where {N, ME}
     iCell = @index(Global, Linear)
     @inbounds begin
@@ -194,8 +194,8 @@ end
 # ---------------------------------------------------------------------------
 # 1-2-1 filter (OneTwoOneFilter)
 # ---------------------------------------------------------------------------
-@kernel function smooth_121_kernel!(Out, A, B, @Const(In), @Const(minLayerCell),
-                                    @Const(maxLayerCell), ::Val{N}, ::Val{NL}) where {N, NL}
+@kernel function smooth_121_kernel!(Out, A, B, In, minLayerCell,
+                                    maxLayerCell, ::Val{N}, ::Val{NL}) where {N, NL}
     iCell = @index(Global, Linear)
     @inbounds begin
         kmin = minLayerCell[iCell]
@@ -249,9 +249,9 @@ end
     end
 end
 
-@kernel function vert_mix_coeff_kernel!(VertDiff, VertVisc, @Const(RiSmoothed), @Const(BVF),
-                                        @Const(minLayerCell), @Const(maxLayerCell),
-                                        @Const(params), ::Val{N}, ::Val{Shear},
+@kernel function vert_mix_coeff_kernel!(VertDiff, VertVisc, RiSmoothed, BVF,
+                                        minLayerCell, maxLayerCell,
+                                        params, ::Val{N}, ::Val{Shear},
                                         ::Val{Conv}) where {N, Shear, Conv}
     iCell = @index(Global, Linear)
     @inbounds begin
@@ -320,10 +320,10 @@ end
 # ---------------------------------------------------------------------------
 # Implicit velocity mixing (VelVertMixSetupOnEdge + TriDiagDiffSolver)
 # ---------------------------------------------------------------------------
-@kernel function vel_vmix_kernel!(Unew, G, H, X, Hw, Xw, Y, @Const(U), @Const(SpecVol),
-                                  @Const(KECell), @Const(PseudoThick), @Const(VertVisc),
-                                  @Const(cellsOnEdge), @Const(minLayerEdgeBot),
-                                  @Const(maxLayerEdgeTop), @Const(dt), @Const(dragParams),
+@kernel function vel_vmix_kernel!(Unew, G, H, X, Hw, Xw, Y, U, SpecVol,
+                                  KECell, PseudoThick, VertVisc,
+                                  cellsOnEdge, minLayerEdgeBot,
+                                  maxLayerEdgeTop, dt, dragParams,
                                   n::Val{N}, ::Val{Drag}, ::Val{Rayleigh}) where {N, Drag, Rayleigh}
     iEdge = @index(Global, Linear)
     @inbounds begin
@@ -401,9 +401,9 @@ end
 # Implicit tracer mixing (TracerVertMixSetupOnCell + TriDiagDiffSolver)
 # tracers are (nTracers, N, nCells) as in PrognosticVars
 # ---------------------------------------------------------------------------
-@kernel function tracer_vmix_kernel!(TrNew, G, H, X, Hw, Xw, Y, @Const(Tr), @Const(SpecVol),
-                                     @Const(PseudoThick), @Const(VertDiff),
-                                     @Const(minLayerCell), @Const(maxLayerCell), @Const(dt),
+@kernel function tracer_vmix_kernel!(TrNew, G, H, X, Hw, Xw, Y, Tr, SpecVol,
+                                     PseudoThick, VertDiff,
+                                     minLayerCell, maxLayerCell, dt,
                                      n::Val{N}) where {N}
     iCell, l = @index(Global, NTuple)
     @inbounds begin
@@ -461,10 +461,10 @@ end
 # ---------------------------------------------------------------------------
 # Explicit bottom drag (TendencyTerms.h BottomDragOnEdge)
 # ---------------------------------------------------------------------------
-@kernel function explicit_bottom_drag_kernel!(Tend, @Const(U), @Const(KECell),
-                                              @Const(PseudoThickEdge), @Const(cellsOnEdge),
-                                              @Const(minLayerEdgeBot), @Const(maxLayerEdgeTop),
-                                              @Const(coeff))
+@kernel function explicit_bottom_drag_kernel!(Tend, U, KECell,
+                                              PseudoThickEdge, cellsOnEdge,
+                                              minLayerEdgeBot, maxLayerEdgeTop,
+                                              coeff)
     iEdge = @index(Global, Linear)
     @inbounds begin
         kbot = maxLayerEdgeTop[iEdge]

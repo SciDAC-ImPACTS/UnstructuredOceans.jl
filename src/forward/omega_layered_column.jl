@@ -290,7 +290,7 @@ function layered_eddy_velocity!(L::OmegaLayered, Mesh; nthreads=DEFAULT_NTHREADS
     return nothing
 end
 
-@kernel function ol_add_eddy!(transVel, @Const(ev), @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
+@kernel function ol_add_eddy!(transVel, ev, minLEB, maxLET, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds for k in 1:N
         if k >= minLEB[e] && k <= maxLET[e]

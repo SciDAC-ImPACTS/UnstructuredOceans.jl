@@ -36,13 +36,13 @@ function horizontal_advection_tendency!(Tend::TendencyVars,
 end
 
 @kernel function thicknessFluxDivOnCell!(tendency,
-                                         @Const(thicknessFlux),
-                                         @Const(nEdgesOnCell),
-                                         @Const(edgesOnCell),
-                                         @Const(maxLevelEdgeTop),
-                                         @Const(edgeSignOnCell),
-                                         @Const(dvEdge),
-                                         @Const(areaCell),
+                                         thicknessFlux,
+                                         nEdgesOnCell,
+                                         edgesOnCell,
+                                         maxLevelEdgeTop,
+                                         edgeSignOnCell,
+                                         dvEdge,
+                                         areaCell,
                                          ::Val{maxEdges},
                                          ::Val{nVertLevels}) where {maxEdges, nVertLevels}
 

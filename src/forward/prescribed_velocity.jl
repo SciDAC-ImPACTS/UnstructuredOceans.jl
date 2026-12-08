@@ -44,9 +44,9 @@ function prescribe_velocity!(u, Mesh, simTime, dt, ::Val{C},
     return nothing
 end
 
-@kernel function prescribe_velocity_kernel!(u, @Const(latEdge), @Const(lonEdge), @Const(angleEdge),
-                                            @Const(boundaryEdge), @Const(radius), @Const(simTime),
-                                            @Const(dt), ::Val{C}, ::Val{DIV},
+@kernel function prescribe_velocity_kernel!(u, latEdge, lonEdge, angleEdge,
+                                            boundaryEdge, radius, simTime,
+                                            dt, ::Val{C}, ::Val{DIV},
                                             ::Val{NV}) where {C, DIV, NV}
     e = @index(Global, Linear)
     @inbounds if boundaryEdge[e] != 1

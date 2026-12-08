@@ -51,11 +51,11 @@ const NTHREADS = 64
 # ---------------------------------------------------------------------------
 # Centered
 # ---------------------------------------------------------------------------
-@kernel function centered_kernel!(Tend, @Const(PressureMid), @Const(PressureInterface),
-                                  @Const(GeomZInterface), @Const(TidalPotential),
-                                  @Const(SelfAttractionLoading), @Const(SpecVol),
-                                  @Const(cellsOnEdge), @Const(dcEdge),
-                                  @Const(minLayerEdgeBot), @Const(maxLayerEdgeTop),
+@kernel function centered_kernel!(Tend, PressureMid, PressureInterface,
+                                  GeomZInterface, TidalPotential,
+                                  SelfAttractionLoading, SpecVol,
+                                  cellsOnEdge, dcEdge,
+                                  minLayerEdgeBot, maxLayerEdgeTop,
                                   ::Val{N}) where {N}
     iEdge = @index(Global, Linear)
     @inbounds begin
@@ -168,9 +168,9 @@ Fixed-trip loops (N each) keep it Enzyme/GPU friendly.
     return k
 end
 
-@kernel function recon_slopes_kernel!(SlopeCt, SlopeSa, @Const(Ct), @Const(Sa),
-                                      @Const(PressureMid), @Const(minLayerCell),
-                                      @Const(maxLayerCell), ::Val{N}) where {N}
+@kernel function recon_slopes_kernel!(SlopeCt, SlopeSa, Ct, Sa,
+                                      PressureMid, minLayerCell,
+                                      maxLayerCell, ::Val{N}) where {N}
     iCell = @index(Global, Linear)
     @inbounds begin
         kmin = minLayerCell[iCell]
@@ -243,13 +243,13 @@ end
 end
 
 @kernel function fv_scan_kernel!(DeltaZIncr, DeltaZMoment, DeltaZFixedP,
-                                 @Const(PressureMid), @Const(PressureInterface),
-                                 @Const(GeomZInterface), @Const(Ct), @Const(Sa),
-                                 @Const(SlopeCt), @Const(SlopeSa),
-                                 @Const(SpecVol), @Const(SpecVolDCt), @Const(SpecVolDSa),
-                                 @Const(SpecVolDP), @Const(cellsOnEdge),
-                                 @Const(minLayerCell), @Const(maxLayerCell),
-                                 @Const(minLayerEdgeBot), @Const(maxLayerEdgeTop),
+                                 PressureMid, PressureInterface,
+                                 GeomZInterface, Ct, Sa,
+                                 SlopeCt, SlopeSa,
+                                 SpecVol, SpecVolDCt, SpecVolDSa,
+                                 SpecVolDP, cellsOnEdge,
+                                 minLayerCell, maxLayerCell,
+                                 minLayerEdgeBot, maxLayerEdgeTop,
                                  n::Val{N}, nq::Val{NQ}) where {N, NQ}
     iEdge = @index(Global, Linear)
     @inbounds begin
@@ -362,11 +362,11 @@ end
     end
 end
 
-@kernel function fv_tendency_kernel!(Tend, @Const(PressureInterface), @Const(DeltaZFixedP),
-                                     @Const(DeltaZMoment), @Const(TidalPotential),
-                                     @Const(SelfAttractionLoading), @Const(cellsOnEdge),
-                                     @Const(dcEdge), @Const(minLayerEdgeBot),
-                                     @Const(maxLayerEdgeTop), ::Val{N}) where {N}
+@kernel function fv_tendency_kernel!(Tend, PressureInterface, DeltaZFixedP,
+                                     DeltaZMoment, TidalPotential,
+                                     SelfAttractionLoading, cellsOnEdge,
+                                     dcEdge, minLayerEdgeBot,
+                                     maxLayerEdgeTop, ::Val{N}) where {N}
     iEdge = @index(Global, Linear)
     @inbounds begin
         kmin = minLayerEdgeBot[iEdge]
@@ -465,9 +465,9 @@ end
 # ---------------------------------------------------------------------------
 # Barotropic (split-explicit)
 # ---------------------------------------------------------------------------
-@kernel function barotropic_kernel!(Tend, @Const(BtrPressAnomaly), @Const(DepthMeanSpecVol),
-                                    @Const(cellsOnEdge), @Const(dcEdge),
-                                    @Const(minLayerEdgeBot), @Const(maxLayerEdgeTop),
+@kernel function barotropic_kernel!(Tend, BtrPressAnomaly, DepthMeanSpecVol,
+                                    cellsOnEdge, dcEdge,
+                                    minLayerEdgeBot, maxLayerEdgeTop,
                                     ::Val{N}) where {N}
     iEdge = @index(Global, Linear)
     @inbounds begin
