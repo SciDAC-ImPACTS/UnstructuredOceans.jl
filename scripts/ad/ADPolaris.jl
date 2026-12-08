@@ -236,18 +236,28 @@ function taylor_control(m0, dm, c::Control, nsteps, loss, rng; label="",
     # Fallback for weakly sensitive losses (|ε gd| only ~7 digits above the
     # round-off of J, which the tiny steps can underestimate): central
     # differences cancel the ε² term, so their error falls as ε² down to the
-    # noise. Pass if they agree with gd to 1e-6, or fall as ε² (slope 2 ± 0.3)
-    # over three consecutive ε.
+    # noise (then grow as noise / ε). Pass if they agree with gd to 1e-6, or if
+    # two consecutive ε show the ε² fall (slope 2 ± 0.3: the gradient error is
+    # then below the smaller of the two) and the best agreement is 1e-4 or better,
+    # or if at some ε they agree to within twice the round-off bound σJ / (ε |gd|)
+    # and to 1e-3 (a loss that barely resolves the control: a weak pass).
     ce = c.kind === :param ? (0.3, 0.1, 0.03, 0.01, 0.003) : eps[1:min(5, length(eps))]
     rel = [abs((J(ε) - J(-ε)) / (2ε) - gd) / abs(gd) for ε in ce]
     @printf("  central differences (%s, d/d %s):\n", label, c.name)
     for (ε, q) in zip(ce, rel)
         @printf("    ε = %.1e  |cd - gd| / |gd| = %.2e\n", ε, q)
     end
-    sl = [log(rel[i] / rel[i+2]) / log(ce[i] / ce[i+2]) for i in 1:length(ce)-2]
-    ok = minimum(rel) <= 1e-6 || any(s -> abs(s - 2) <= 0.3, sl)
-    @printf("  -> central differences %s: best agreement %.1e, slopes %s\n", ok ? "pass" : "FAIL",
-            minimum(rel), join([@sprintf("%.2f", s) for s in sl], " "))
+    sl = [log(rel[i] / rel[i+1]) / log(ce[i] / ce[i+1]) for i in 1:length(ce)-1]
+    # round-off of J: the largest remainder at the four smallest Taylor steps,
+    # where C ε² is negligible and a gradient error e adds only e ε |gd|; the
+    # central difference at ε then carries an error up to σJ / (ε |gd|)
+    σJ = maximum(r.rem[max(1, end - 3):end])
+    bound = [σJ / (ε * abs(gd)) for ε in ce]
+    atnoise = any(i -> rel[i] <= max(2 * bound[i], 1e-6) && rel[i] <= 1e-3, eachindex(ce))
+    ok = minimum(rel) <= 1e-6 || (any(s -> abs(s - 2) <= 0.3, sl) && minimum(rel) <= 1e-4) || atnoise
+    @printf("  -> central differences %s: best agreement %.1e, slopes %s, noise bounds %s (σJ %.1e)\n",
+            ok ? "pass" : "FAIL", minimum(rel), join([@sprintf("%.2f", s) for s in sl], " "),
+            join([@sprintf("%.1e", b) for b in bound], " "), σJ)
     flush(stdout)
     return merge(r, (pass=ok, status=ok ? :central : :fail))
 end

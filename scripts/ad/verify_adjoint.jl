@@ -14,7 +14,8 @@
 # Each <dir> holds omega.yml and its inputs (copied from a Polaris forward step);
 # the cases run one after the other in one process (compiled code is reused).
 # Env: VA_MODES (default "timing,taylor,dot"; also "bitwise"), VA_LOSSES (comma
-# list of loss names to keep, default all), VA_CONTROLS (likewise).
+# list of loss names to keep, default all), VA_CONTROLS (likewise), VA_HEAP_GIB
+# (GPU malloc heap in GiB).
 using Printf
 using Random
 using Serialization
@@ -30,6 +31,12 @@ if BK == "cuda"
 end
 const backend = BK == "cuda" ? CUDA.CUDABackend() : KA.CPU()
 const MODES = split(get(ENV, "VA_MODES", "timing,taylor,dot"), ",")
+# VA_HEAP_GIB: GPU in-kernel malloc heap (GiB) set before any AD kernel is loaded
+# (ensure_ad_device_heap! only raises it, to AD_DEVICE_HEAP_BYTES = 4 GiB)
+if BK == "cuda" && haskey(ENV, "VA_HEAP_GIB")
+    UnstructuredOceans.set_ad_device_heap!(backend; bytes=round(Int, parse(Float64, ENV["VA_HEAP_GIB"]) * 2^30))
+    println("GPU malloc heap set to ", UnstructuredOceans.ad_device_heap(backend) / 2^30, " GiB")
+end
 
 # stdout to a file is block-buffered: flush it regularly for the job logs
 const FLUSHER = Timer(_ -> flush(stdout), 10; interval=10)

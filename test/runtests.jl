@@ -87,6 +87,9 @@ end
             # checkpointed adjoints of whole runs: scramble test of the checkpointed
             # state, checkpointed vs plain reverse, Taylor and dot tests (Phase 0)
             include_isolated("enzyme/test_Enzyme_checkpointed.jl")
+            # checkpointed adjoints of the shallow-water Polaris configurations
+            # (manufactured_solution x4, geostrophic, barotropic_gyre; Phase 1)
+            include_isolated("enzyme/test_Enzyme_polaris_sw.jl")
         end
     end
 end
