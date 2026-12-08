@@ -27,6 +27,7 @@ ensure_ad_device_heap!
 ad_device_heap
 AD_DEVICE_HEAP_BYTES
 DEFAULT_NTHREADS
+UnstructuredOceans.control_array
 ```
 
 ## Mesh
@@ -118,6 +119,9 @@ layered_carry
 layered_carry_paths
 layered_param_paths
 layered_static_paths
+ocn_build_model
+ocn_expose_controls
+ocn_controls
 ```
 
 ## Input / output

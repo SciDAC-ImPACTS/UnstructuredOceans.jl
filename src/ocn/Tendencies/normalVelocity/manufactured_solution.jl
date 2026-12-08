@@ -21,6 +21,7 @@ function forcing_tendency!(Tend::TendencyVars,
                            Mesh::Mesh,
                            ::Type{ManufacturedSolutionForcing};
                            stageTime=nothing,
+                           controls=nothing,
                            nthreads=DEFAULT_NTHREADS)
     stageTime === nothing &&
         error("ManufacturedSolutionForcing needs the stage time (stageTime kwarg)")
@@ -30,7 +31,8 @@ function forcing_tendency!(Tend::TendencyVars,
     nVertLevels = Mesh.VertMesh.nVertLevels
     kernel! = manufactured_velocity_kernel!(backend, nthreads)
     kernel!(Tend.tendNormalVelocity, xᵉ, yᵉ, fᵉ, angleEdge,
-            Mesh.Forcing.manufactured, stageTime, nEdges,
+            control_array(controls, Val(:manufactured), Mesh.Forcing.manufactured),
+            stageTime, nEdges,
             ndrange=(nEdges, nVertLevels))
     return nothing
 end

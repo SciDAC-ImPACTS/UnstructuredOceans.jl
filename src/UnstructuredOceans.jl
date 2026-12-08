@@ -9,7 +9,8 @@ module UnstructuredOceans
     # automatic differentiation of whole runs (forward/ad_support.jl)
     export AbstractLoss, SshSquared, WeightedSum, Misfit, RegionTracerContent, TimeIntegrated,
            ocn_loss!, ocn_loss_value, ocn_checkpoint_copy, layered_params, layered_carry,
-           layered_param_paths, layered_carry_paths, layered_static_paths
+           layered_param_paths, layered_carry_paths, layered_static_paths,
+           ocn_build_model, ocn_expose_controls, ocn_controls
 
     # MPASMesh
     export VerticalMesh, read_horz_mesh, Mesh, HorzMesh, Constants, ForcingVars, TransportVars,

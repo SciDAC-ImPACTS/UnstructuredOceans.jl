@@ -367,3 +367,100 @@ function ocn_checkpoint_copy(m::OceanModel{TS}) where {TS}
                       simTime=m.simTime === nothing ? nothing : copy(m.simTime),
                       physics=_checkpoint_physics(m.physics))
 end
+
+# ===========================================================================
+# Shallow-water models from an Omega/Polaris configuration, and their controls
+# ===========================================================================
+
+"""
+    ocn_build_model(config_fp; backend=KA.CPU(), viscDel2=nothing) -> (model, Setup)
+
+An [`OceanModel`](@ref) for the configuration file `config_fp` (an Omega
+`omega.yml` or an MPAS-style yaml), set up as the driver
+(`src/driver/mpas_ocean.jl`) sets up a cold start: `ocn_init`, the time
+integrator and the physics of the configuration, the multilayer initialisation
+(`layered_init!`) or the split-explicit initialisation (`split_explicit_init!`),
+and `simTime = 0`. Stepping `model` with [`ocn_step!`](@ref) gives the driver's
+states. `viscDel2` is passed to the model (default: the mesh viscosity). The
+input files are read relative to the current directory, as in the driver.
+"""
+function ocn_build_model(config_fp::AbstractString; backend=KernelAbstractions.CPU(),
+                         viscDel2=nothing)
+    Setup, Diag, Tend, Prog = ocn_init(config_fp; backend=backend)
+    dt_seconds = Dates.value(Dates.Millisecond(Setup.timeManager.timeStep)) / 1000
+    dt = KernelAbstractions.zeros(backend, Float64, 1)
+    copyto!(dt, [dt_seconds])
+    integrator = integrator_from_config(Setup.config, dt_seconds)
+    physics = ocn_physics(Setup.config, Setup.mesh)
+    layered = get(physics, :layered, nothing)
+    if layered !== nothing
+        layered_init!(layered, Prog, Setup.mesh, dt)
+    elseif integrator <: SplitExplicitRK2
+        split_explicit_init!(Prog, Setup.mesh)
+    end
+    simTime = KernelAbstractions.zeros(backend, Float64, 1)
+    model = OceanModel(integrator, Prog, Diag, Tend, Setup.mesh, dt; viscDel2=viscDel2,
+                       simTime=simTime, physics=physics)
+    return model, Setup
+end
+
+const _NV = NormalVelocity
+const _LT = LayerThickness
+
+"""
+    ocn_expose_controls(model::OceanModel; viscDel2=true, viscDel4=true,
+                        windStress=true, manufactured=true) -> OceanModel
+
+`model` (shallow-water path) with its mesh parameters replaced by separate
+copies, so that reverse mode ([`ocn_run_loop_checkpointed!`](@ref)) accumulates
+their gradients into the shadow's copies (the mesh itself is inactive). The
+values are the same, so the forward run is bitwise unchanged. Exposed when
+the term is used by the configuration:
+- `viscDel2`: the Laplacian viscosity (`model.viscDel2`, a copy of
+  `Edges.momentumDel2`; read as `viscDel2[1]`), also when the del2 term is off
+  (ν₂ = 0: the gradient is the sensitivity to adding viscosity);
+- `viscDel4`: `[ν₄, DivFactor]` (`Edges.momentumDel4`) when `Del4` is in `mixing`;
+- `windStress`: `Forcing.windStressEdge` when `WindForcing` is in `forcings`;
+- `manufactured`: the manufactured-solution constants `Forcing.manufactured`
+  (`[H0, η0, kx, ky, ω, g, ν₂, ν₄]`, see `manufactured_params`) when the
+  manufactured forcing is on.
+The copies sit in `physics.controls`; [`ocn_controls`](@ref) returns them (of a
+model, or of its shadow after an adjoint run: the gradients).
+"""
+function ocn_expose_controls(m::OceanModel{TS}; viscDel2::Bool=true, viscDel4::Bool=true,
+                             windStress::Bool=true, manufactured::Bool=true) where {TS}
+    ph = m.physics
+    haskey(ph, :layered) && throw(ArgumentError(
+        "ocn_expose_controls is for the shallow-water path; the multilayer parameters " *
+        "are differentiable already (layered_params)"))
+    E = m.Mesh.HorzMesh.Edges; F = m.Mesh.Forcing
+    c = haskey(ph, :controls) ? ph.controls : (;)
+    mixing = get(ph, :mixing, (_NV.Del2,))
+    forcings = get(ph, :forcings, (_NV.WindForcing,))
+    tforcings = get(ph, :thicknessForcings, ())
+    viscDel4 && any(t -> t === _NV.Del4, mixing) && !haskey(c, :viscDel4) &&
+        (c = merge(c, (viscDel4=copy(E.momentumDel4),)))
+    windStress && any(t -> t === _NV.WindForcing, forcings) && !haskey(c, :windStress) &&
+        (c = merge(c, (windStress=copy(F.windStressEdge),)))
+    manufactured && !haskey(c, :manufactured) &&
+        (any(t -> t === _NV.ManufacturedSolutionForcing, forcings) ||
+         any(t -> t === _LT.ManufacturedThicknessForcing, tforcings)) &&
+        (c = merge(c, (manufactured=copy(F.manufactured),)))
+    ν2 = (viscDel2 && m.viscDel2 === nothing) ? copy(E.momentumDel2) : m.viscDel2
+    ph2 = isempty(c) ? ph : merge(ph, (controls=c,))
+    return OceanModel(TS, m.Prog, m.Diag, m.Tend, m.Mesh, m.dt; viscDel2=ν2,
+                      simTime=m.simTime, physics=ph2)
+end
+
+"""
+    ocn_controls(model::OceanModel) -> NamedTuple
+
+The parameter controls of a shallow-water model exposed by
+[`ocn_expose_controls`](@ref): `viscDel2` (if the model carries one) and the
+arrays of `physics.controls`. Applied to the shadow after
+[`ocn_run_loop_checkpointed!`](@ref), the gradients.
+"""
+function ocn_controls(m::OceanModel)
+    c = get(m.physics, :controls, (;))
+    return m.viscDel2 === nothing ? c : merge((viscDel2=m.viscDel2,), c)
+end

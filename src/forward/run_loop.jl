@@ -229,8 +229,10 @@ length-1 device array. Keywords:
   time-dependent forcing (e.g. the manufactured solution); it is part of the
   checkpointed state so recomputed steps see the right forcing time.
 - `physics`: the NamedTuple from [`ocn_physics`](@ref) (default: the historical
-  MPAS physics). It holds compile-time choices only; the viscosity is the
-  `viscDel2` field, never a `physics` entry.
+  MPAS physics). It holds compile-time choices, plus (shallow-water path) an
+  optional `controls` NamedTuple of parameter arrays made differentiable by
+  [`ocn_expose_controls`](@ref); the viscosity is the `viscDel2` field, never a
+  `physics` entry.
 
 Used as the evolving unit of state in the checkpointed reverse-mode adjoint; see
 [`ocn_run_loop_checkpointed!`](@ref).

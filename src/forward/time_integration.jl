@@ -235,6 +235,9 @@ differentiated by Enzyme. `viscDel2` is the Laplacian viscosity as a length-1
 device array; `nothing` (the default) uses the value stored on the mesh edges
 (`Mesh.HorzMesh.Edges.momentumDel2`), read where the mixing kernel is launched.
 Threading a separate array explicitly enables AD with respect to viscosity.
+`controls` does the same for the other mesh parameters of the shallow-water
+terms (a NamedTuple with keys `viscDel4`, `windStress`, `manufactured`, or
+`nothing`; see [`control_array`](@ref) and [`ocn_expose_controls`](@ref)).
 `nthreads` sets the kernel workgroup size. Returns `nothing`.
 """
 function ocn_timestep(dt,
@@ -253,6 +256,7 @@ function ocn_timestep(dt,
                       tracerVertAdv=UnstructuredOceans.TracerTendency.NoVertTracerAdv,
                       prescribeVelocity=PrescribeNone,
                       viscDel2=nothing,
+                      controls=nothing,
                       simTime=nothing,
                       layered=nothing,
                       nthreads=DEFAULT_NTHREADS)
@@ -332,8 +336,8 @@ function ocn_timestep(dt,
 
     for RK_step in 1:4
         set_stage_time!(stageTime, simTime, dt, Val(c[RK_step]), backend)
-        compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis, forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=stageTime, pressureGradient=pressureGradient, nthreads=nthreads)
-        compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh; thicknessForcings=thicknessForcings, stageTime=stageTime, thicknessFlux=thicknessFlux, nthreads=nthreads)
+        compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis, forcings=forcings, mixing=mixing, viscDel2=viscDel2, controls=controls, stageTime=stageTime, pressureGradient=pressureGradient, nthreads=nthreads)
+        compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh; thicknessForcings=thicknessForcings, stageTime=stageTime, controls=controls, thicknessFlux=thicknessFlux, nthreads=nthreads)
         if withTracers
             compute_tracer_tendency!(Tend, Prog, Diag, Mesh, dt; horizontal=tracerHorzAdv,
                                      vertical=tracerVertAdv, projDt=Val(proj[RK_step]),
@@ -483,6 +487,7 @@ function ocn_timestep(timestep,
                       pressureGradient=UnstructuredOceans.NormalVelocity.sshGradient,
                       thicknessFlux::Val=Val(true),
                       viscDel2=nothing,
+                      controls=nothing,
                       simTime=nothing,
                       nthreads=DEFAULT_NTHREADS)
     backend = KernelAbstractions.get_backend(Prog.ssh[end])
@@ -497,10 +502,10 @@ function ocn_timestep(timestep,
     diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
 
     # compute normalVelocity tenedency
-    compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis, forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=simTime, pressureGradient=pressureGradient, nthreads=nthreads)
+    compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis, forcings=forcings, mixing=mixing, viscDel2=viscDel2, controls=controls, stageTime=simTime, pressureGradient=pressureGradient, nthreads=nthreads)
 
     # compute layerThickness tendency
-    compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh; thicknessForcings=thicknessForcings, stageTime=simTime, thicknessFlux=thicknessFlux, nthreads=nthreads)
+    compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh; thicknessForcings=thicknessForcings, stageTime=simTime, controls=controls, thicknessFlux=thicknessFlux, nthreads=nthreads)
 
     # update the state variables by the tendencies
     nEdges      = Mesh.HorzMesh.Edges.nEdges
@@ -561,6 +566,7 @@ function ocn_timestep(timestep,
                       pressureGradient=UnstructuredOceans.NormalVelocity.sshGradient,
                       thicknessFlux::Val=Val(true),
                       viscDel2=nothing,
+                      controls=nothing,
                       simTime=nothing,
                       layered=nothing,
                       nthreads=DEFAULT_NTHREADS)
@@ -581,7 +587,7 @@ function ocn_timestep(timestep,
     diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
     set_stage_time!(stageTime, simTime, timestep, Val(1.0), backend)
     compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis,
-        forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=stageTime,
+        forcings=forcings, mixing=mixing, viscDel2=viscDel2, controls=controls, stageTime=stageTime,
         pressureGradient=pressureGradient, nthreads=nthreads)
     step!(normalVelocity[end], Tend.tendNormalVelocity, timestep, nEdges,
           ndrange=(nEdges, nVertLevels))
@@ -590,7 +596,7 @@ function ocn_timestep(timestep,
     diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
     set_stage_time!(stageTime, simTime, timestep, Val(0.0), backend)
     compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh;
-        thicknessForcings=thicknessForcings, stageTime=stageTime, thicknessFlux=thicknessFlux,
+        thicknessForcings=thicknessForcings, stageTime=stageTime, controls=controls, thicknessFlux=thicknessFlux,
         nthreads=nthreads)
     step!(layerThickness[end], Tend.tendLayerThickness, timestep, nCells,
           ndrange=(nCells, nVertLevels))
@@ -616,6 +622,7 @@ function ocn_timestep(timestep,
                       pressureGradient=UnstructuredOceans.NormalVelocity.sshGradient,
                       thicknessFlux::Val=Val(true),
                       viscDel2=nothing,
+                      controls=nothing,
                       simTime=nothing,
                       nthreads=DEFAULT_NTHREADS) where {N}
     backend = KernelAbstractions.get_backend(Prog.ssh[end])
@@ -638,7 +645,7 @@ function ocn_timestep(timestep,
         diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
         set_stage_time!(stageTime, simTime, timestep, Val(iter == 1 ? 0.0 : 0.5), backend)
         compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=coriolis,
-            forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=stageTime,
+            forcings=forcings, mixing=mixing, viscDel2=viscDel2, controls=controls, stageTime=stageTime,
             pressureGradient=pressureGradient, nthreads=nthreads)
         substep!(uS, uN, Tend.tendNormalVelocity, timestep, nEdges, Val(0.5),
                  ndrange=(nEdges, nVertLevels))
@@ -647,7 +654,7 @@ function ocn_timestep(timestep,
         diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
         set_stage_time!(stageTime, simTime, timestep, Val(0.5), backend)
         compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh;
-            thicknessForcings=thicknessForcings, stageTime=stageTime, thicknessFlux=thicknessFlux,
+            thicknessForcings=thicknessForcings, stageTime=stageTime, controls=controls, thicknessFlux=thicknessFlux,
         nthreads=nthreads)
         substep!(hS, hN, Tend.tendLayerThickness, timestep, nCells, Val(final ? 1.0 : 0.5),
                  ndrange=(nCells, nVertLevels))
@@ -752,6 +759,7 @@ function ocn_timestep(timestep,
                       thicknessForcings=(),
                       mixing=(UnstructuredOceans.NormalVelocity.Del2,),
                       viscDel2=nothing,
+                      controls=nothing,
                       simTime=nothing,
                       layered=nothing,
                       nthreads=DEFAULT_NTHREADS) where {NIter, NBtr, NCor}
@@ -808,7 +816,7 @@ function ocn_timestep(timestep,
         hEdge = Diag.layerThicknessEdge     # MeanPseudoThickEdge = FluxPseudoThickEdge (Center)
         set_stage_time!(stageTime, simTime, timestep, Val(iter == 1 ? 0.0 : 0.5), backend)
         compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh; coriolis=baseCoriolis,
-            forcings=forcings, mixing=mixing, viscDel2=viscDel2, stageTime=stageTime,
+            forcings=forcings, mixing=mixing, viscDel2=viscDel2, controls=controls, stageTime=stageTime,
             pressureGradient=NVel.noPressureGradient, nthreads=nthreads)
         for _ in 1:NCor   # doBaroclinicCoriolisIteration
             copy2d!(iterTend, Tend.tendNormalVelocity, nEdges, ndrange=(nEdges, nVertLevels))
@@ -865,7 +873,7 @@ function ocn_timestep(timestep,
         # ---- Stage 3: thickness (doThicknessTracerUpdate) ------------------------
         set_stage_time!(stageTime, simTime, timestep, Val(0.5), backend)
         compute_layer_thickness_tendency!(Tend, Prog, Diag, Mesh;
-            thicknessForcings=thicknessForcings, stageTime=stageTime, nthreads=nthreads)
+            thicknessForcings=thicknessForcings, stageTime=stageTime, controls=controls, nthreads=nthreads)
         substep!(hNext, hCur, Tend.tendLayerThickness, timestep, nCells,
                  Val(final ? 1.0 : 0.5), ndrange=(nCells, nVertLevels))
         if final   # reconstructNormalVelocity: u^{n+1} = 2u_bcl* - u_bcl^n + u_btr

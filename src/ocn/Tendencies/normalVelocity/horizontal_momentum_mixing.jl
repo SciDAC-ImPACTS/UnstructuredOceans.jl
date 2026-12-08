@@ -14,6 +14,7 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
                                               Mesh::Mesh,
                                               ::Type{Del2};
                                               viscDel2=nothing,
+                                              controls=nothing,
                                               nthreads=DEFAULT_NTHREADS)
     backend = KA.get_backend(Tend.tendNormalVelocity)
 
@@ -109,13 +110,15 @@ L_e = m_e\\,\\frac{D_{c_2}-D_{c_1}}{d_{c,e}} - \\frac{\\zeta_{v_2}-\\zeta_{v_1}}
   - \\frac{\\zeta^{(2)}_{v_2}-\\zeta^{(2)}_{v_1}}{d_{v,e}}\\right]
 ```
 on interior edges, with ``\\gamma`` = `DivFactor`. ``\\nu_4`` and ``\\gamma`` come
-from `Edges.momentumDel4` (a device array, so no host scalar reaches the kernel).
+from `Edges.momentumDel4` (a device array, so no host scalar reaches the kernel),
+or from `controls.viscDel4` when given (a separate, differentiable copy).
 """
 function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
                                               Prog::PrognosticVars,
                                               Diag::DiagnosticVars,
                                               Mesh::Mesh,
                                               ::Type{Del4};
+                                              controls=nothing,
                                               nthreads=DEFAULT_NTHREADS, kwargs...)
     backend = KA.get_backend(Tend.tendNormalVelocity)
     @unpack Edges = Mesh.HorzMesh
@@ -131,9 +134,11 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
     DivergenceOnCell!(del2DivCell, del2Edge, divScratch, Mesh; nthreads=nthreads)
     CurlOnVertex!(del2RelVortVertex, del2Edge, Mesh; nthreads=nthreads)
 
+    # resolved here, from the inactive mesh, as viscDel2 above (see control_array)
+    viscDel4 = control_array(controls, Val(:viscDel4), Edges.momentumDel4)
     tend! = del4_tendency_kernel!(backend, nthreads)
     tend!(Tend.tendNormalVelocity, del2DivCell, del2RelVortVertex, cellsOnEdge,
-          verticesOnEdge, dcEdge, dvEdge, Edges.momentumDel4, boundaryEdge, nEdges,
+          verticesOnEdge, dcEdge, dvEdge, viscDel4, boundaryEdge, nEdges,
           ndrange=(nEdges, nVertLevels))
     return nothing
 end
