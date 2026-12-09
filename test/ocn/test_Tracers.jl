@@ -137,7 +137,7 @@ end
             w = fill(0.3, nV + 1, 1); w[1] = 0; w[end] = 0
             flx = zeros(1, nV + 1, 1); lo = similar(flx); tend = zeros(1, nV, 1)
             TT.vert_flux!(KA.CPU(), 64)(flx, lo, φ, h, w, [0.25], Val(1), Val(nV), Val(O),
-                                        Val(false), ndrange=1)
+                                        Val(false), ndrange=(1, nV + 1))
             TT.vert_std_tend!(KA.CPU(), 64)(tend, flx, Val(1), Val(nV), ndrange=1)
             # d(hφ)/dt = -(w φ)_top + (w φ)_bot = -dz w dφ/dz with z up (w>0 up)
             exact = [-dz * 0.3 * 2π * cos(2π * z[k]) for k in 1:nV]

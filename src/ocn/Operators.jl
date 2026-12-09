@@ -43,6 +43,26 @@ straight-line code: a fold whose loop must not survive into Enzyme (see
     end
 end
 
+"""
+    maybe_static_reduce(f, init, Val(N), Val(unroll), args...)
+
+`static_reduce(f, init, Val(N), args...)` when `unroll` is `true`, otherwise the
+same reduction as an ordinary loop (`acc = f(i, acc, args...)` for `i = 1:N`).
+For kernels where the unrolled form is needed on GPUs (Enzyme's malloc'd loop
+cache) but costs time in the CPU adjoint; pass `Val(KernelAbstractions.isgpu(backend))`.
+Both forms perform the same operations in the same order.
+"""
+@inline maybe_static_reduce(f::F, init, ::Val{N}, ::Val{true}, args::Vararg{Any, M}) where {F, N, M} =
+    static_reduce(f, init, Val(N), args...)
+@inline function maybe_static_reduce(f::F, init, ::Val{N}, ::Val{false},
+                                     args::Vararg{Any, M}) where {F, N, M}
+    acc = init
+    for i in 1:N
+        acc = f(i, acc, args...)
+    end
+    return acc
+end
+
 @doc raw"""
     DivergenceOnCell()
 

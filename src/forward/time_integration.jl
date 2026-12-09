@@ -802,6 +802,7 @@ function ocn_timestep(timestep,
     corKernel! = NVel.coriolis_force_tendency_kernel!(backend, nthreads)
     bclUpdate! = se_bcl_update!(backend, nthreads)
     btrVel!    = se_btr_velocity!(backend, nthreads)
+    VGPU       = Val(KernelAbstractions.isgpu(backend))   # unroll neighbour loops on GPUs
     btrSsh!    = se_btr_ssh!(backend, nthreads)
     btrAcc!    = se_btr_accumulate!(backend, nthreads)
 
@@ -838,23 +839,23 @@ function ocn_timestep(timestep,
             # velocity predictor: Coriolis(u), -g∇η
             btrVel!(uSubPre, uSubCur, uSubCur, etaSubCur, etaSubCur, btrForcing, E.fᵉ,
                     E.edgesOnEdge, E.weightsOnEdge, E.cellsOnEdge, E.dcEdge, maxLevelEdgeTop,
-                    E.boundaryEdge, gravity, timestep, Val(0.0), Val(NBtr), VEOE,
+                    E.boundaryEdge, gravity, timestep, Val(0.0), Val(NBtr), VEOE, VGPU,
                     ndrange=nEdges)
             # SSH predictor: flux with u = blend(γ1, u, u_pre)
             btrSsh!(etaSubPre, etaSubCur, uSubCur, uSubPre, etaSubCur, etaSubCur, etaNext,
                     bclThickEdge, C.edgesOnCell, C.edgeSignOnCell, E.dvEdge, C.areaCell,
                     E.cellsOnEdge, maxLevelEdgeTop, E.boundaryEdge, timestep,
-                    Val(SE_GAMMA1), Val(0.0), Val(NBtr), VEOC, ndrange=nCells)
+                    Val(SE_GAMMA1), Val(0.0), Val(NBtr), VEOC, VGPU, ndrange=nCells)
             # velocity corrector: Coriolis(u_pre), -g∇ blend(γ2, η, η_pre)
             btrVel!(uSubCor, uSubCur, uSubPre, etaSubCur, etaSubPre, btrForcing, E.fᵉ,
                     E.edgesOnEdge, E.weightsOnEdge, E.cellsOnEdge, E.dcEdge, maxLevelEdgeTop,
-                    E.boundaryEdge, gravity, timestep, Val(SE_GAMMA2), Val(NBtr), VEOE,
+                    E.boundaryEdge, gravity, timestep, Val(SE_GAMMA2), Val(NBtr), VEOE, VGPU,
                     ndrange=nEdges)
             # SSH corrector: flux with u = blend(γ3, u, u_cor), η = blend(γ2, η, η_pre)
             btrSsh!(etaSubCor, etaSubCur, uSubCur, uSubCor, etaSubCur, etaSubPre, etaNext,
                     bclThickEdge, C.edgesOnCell, C.edgeSignOnCell, E.dvEdge, C.areaCell,
                     E.cellsOnEdge, maxLevelEdgeTop, E.boundaryEdge, timestep,
-                    Val(SE_GAMMA3), Val(SE_GAMMA2), Val(NBtr), VEOC, ndrange=nCells)
+                    Val(SE_GAMMA3), Val(SE_GAMMA2), Val(NBtr), VEOC, VGPU, ndrange=nCells)
             # accumulate the time-mean velocity and transport
             btrAcc!(uBtrNext, btrFlux, uSubCur, uSubCor, etaSubCur, etaSubCor, etaNext,
                     bclThickEdge, E.cellsOnEdge, maxLevelEdgeTop, E.boundaryEdge,
@@ -962,17 +963,16 @@ end
 @kernel function se_btr_velocity!(uOut, uBase, uCor, etaA, etaB, btrForcing, fEdge,
                                   edgesOnEdge, weightsOnEdge, cellsOnEdge, dcEdge,
                                   maxLevelEdgeTop, boundaryEdge, gravity, dt,
-                                  ::Val{G}, ::Val{NSub}, ::Val{MaxEOE}) where {G, NSub, MaxEOE}
+                                  ::Val{G}, ::Val{NSub}, ::Val{MaxEOE},
+                                  ::Val{GPU}) where {G, NSub, MaxEOE, GPU}
     e = @index(Global, Linear)
     @inbounds nLev = maxLevelEdgeTop[e]
     if boundaryEdge[e] != 1 && nLev >= 1
-        cor = 0.0
-        @inbounds for i in 1:MaxEOE
-            j = edgesOnEdge[e, i]
-            if j != 0
-                cor += weightsOnEdge[e, i] * uCor[j] * fEdge[j]
-            end
-        end
+        # neighbour loop unrolled on GPUs (a loop left in the kernel made the GPU
+        # augmented forward device-malloc its cache in every thread); a plain loop
+        # on the CPU, where the unrolled form slows the adjoint
+        cor = maybe_static_reduce(se_btr_cor_term, 0.0, Val(MaxEOE), Val(GPU), e,
+                                  edgesOnEdge, weightsOnEdge, uCor, fEdge)
         @inbounds c1 = cellsOnEdge[1, e]
         @inbounds c2 = cellsOnEdge[2, e]
         @inbounds eta1 = (1.0 - G) * etaA[c1] + G * etaB[c1]
@@ -984,29 +984,47 @@ end
     end
 end
 
+@inline function se_btr_cor_term(i, cor, e, edgesOnEdge, weightsOnEdge, uCor, fEdge)
+    @inbounds j = edgesOnEdge[e, i]
+    if j != 0
+        @inbounds cor += weightsOnEdge[e, i] * uCor[j] * fEdge[j]
+    end
+    return cor
+end
+
 # Barotropic SSH predictor/corrector (btrPressurePredictor/Corrector), centred edge
 # thickness: flux = (H_bcl + ½Σ(η_blend - η_ref)) u_blend.
 @kernel function se_btr_ssh!(etaOut, etaBase, uA, uB, etaA, etaB, etaRef, bclThickEdge,
                              edgesOnCell, edgeSignOnCell, dvEdge, areaCell, cellsOnEdge,
                              maxLevelEdgeTop, boundaryEdge, dt,
-                             ::Val{GU}, ::Val{GE}, ::Val{NSub}, ::Val{MaxE}) where {GU, GE, NSub, MaxE}
+                             ::Val{GU}, ::Val{GE}, ::Val{NSub}, ::Val{MaxE},
+                             ::Val{GPU}) where {GU, GE, NSub, MaxE, GPU}
     c = @index(Global, Linear)
-    div = 0.0
-    @inbounds for i in 1:MaxE
-        e = edgesOnCell[i, c]
-        if e != 0
-            if boundaryEdge[e] != 1 && maxLevelEdgeTop[e] >= 1
-                c1 = cellsOnEdge[1, e]
-                c2 = cellsOnEdge[2, e]
-                u = (1.0 - GU) * uA[e] + GU * uB[e]
-                d1 = (1.0 - GE) * etaA[c1] + GE * etaB[c1] - etaRef[c1]
-                d2 = (1.0 - GE) * etaA[c2] + GE * etaB[c2] - etaRef[c2]
-                flux = (bclThickEdge[e] + 0.5 * (d1 + d2)) * u
-                div += edgeSignOnCell[i, c] * dvEdge[e] * flux
-            end
+    # edge loop unrolled on GPUs only, see se_btr_velocity!
+    div = maybe_static_reduce(se_btr_ssh_term, 0.0, Val(MaxE), Val(GPU), c, uA, uB, etaA,
+                        etaB, etaRef,
+                        bclThickEdge, edgesOnCell, edgeSignOnCell, dvEdge, cellsOnEdge,
+                        maxLevelEdgeTop, boundaryEdge, Val(GU), Val(GE))
+    @inbounds etaOut[c] = etaBase[c] + (dt[1] / NSub) * div / areaCell[c]
+end
+
+@inline function se_btr_ssh_term(i, div, c, uA, uB, etaA, etaB, etaRef, bclThickEdge,
+                                 edgesOnCell, edgeSignOnCell, dvEdge, cellsOnEdge,
+                                 maxLevelEdgeTop, boundaryEdge, ::Val{GU},
+                                 ::Val{GE}) where {GU, GE}
+    @inbounds e = edgesOnCell[i, c]
+    if e != 0
+        @inbounds if boundaryEdge[e] != 1 && maxLevelEdgeTop[e] >= 1
+            c1 = cellsOnEdge[1, e]
+            c2 = cellsOnEdge[2, e]
+            u = (1.0 - GU) * uA[e] + GU * uB[e]
+            d1 = (1.0 - GE) * etaA[c1] + GE * etaB[c1] - etaRef[c1]
+            d2 = (1.0 - GE) * etaA[c2] + GE * etaB[c2] - etaRef[c2]
+            flux = (bclThickEdge[e] + 0.5 * (d1 + d2)) * u
+            div += edgeSignOnCell[i, c] * dvEdge[e] * flux
         end
     end
-    @inbounds etaOut[c] = etaBase[c] + (dt[1] / NSub) * div / areaCell[c]
+    return div
 end
 
 # btrCorrectorAccumulate

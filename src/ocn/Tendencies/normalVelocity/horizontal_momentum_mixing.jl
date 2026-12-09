@@ -48,8 +48,7 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
             viscDel2,
             boundaryEdge,
             maxLevelEdge.Top,
-            Val(VertMesh.nVertLevels),   # static vertical bound for a register-resident Enzyme tape
-            ndrange=nEdges)
+            ndrange=(nEdges, VertMesh.nVertLevels))
 
     # No host KA.synchronize: redundant on a single CUDA stream, and its
     # nonblocking sync worker segfaults Enzyme reverse mode (see UnstructuredOceansEnzymeExt).
@@ -57,6 +56,10 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
     @pack! Tend = tendNormalVelocity
 end
 
+# One thread per (edge, level): a level loop left in the kernel (several layers)
+# made Enzyme's GPU augmented forward device-malloc its cache in every thread (see
+# static_foreach in Operators.jl). The `k <= nLevels` guard keeps the active levels
+# of the former loop; same arithmetic per (k, iEdge).
 @kernel function horizontal_momentum_mixing_del2(tendency,
                                                   div,
                                                   relVort,
@@ -66,35 +69,24 @@ end
                                                   dvEdge,
                                                   viscDel2,
                                                   boundaryEdge,
-                                                  maxLevelEdgeTop,
-                                                  ::Val{nVertLevels}) where {nVertLevels}
+                                                  maxLevelEdgeTop)
 
-    iEdge = @index(Global, Linear)
+    iEdge, k = @index(Global, NTuple)
 
     if boundaryEdge[iEdge] != 1
-        @inbounds @private iCell1   = cellsOnEdge[1, iEdge]
-        @inbounds @private iCell2   = cellsOnEdge[2, iEdge]
-        @inbounds @private iVertex1 = verticesOnEdge[1, iEdge]
-        @inbounds @private iVertex2 = verticesOnEdge[2, iEdge]
+        @inbounds iCell1   = cellsOnEdge[1, iEdge]
+        @inbounds iCell2   = cellsOnEdge[2, iEdge]
+        @inbounds iVertex1 = verticesOnEdge[1, iEdge]
+        @inbounds iVertex2 = verticesOnEdge[2, iEdge]
 
-        @inbounds @private dcEdgeInv = 1.0 / dcEdge[iEdge]
-        @inbounds @private dvEdgeInv = 1.0 / dvEdge[iEdge]
+        @inbounds dcEdgeInv = 1.0 / dcEdge[iEdge]
+        @inbounds dvEdgeInv = 1.0 / dvEdge[iEdge]
 
-        # Static bound `nVertLevels` (a compile-time `Val`) instead of the runtime
-        # `maxLevelEdgeTop[iEdge]`: for one layer the loop disappears and Enzyme's
-        # reverse tape stays in registers rather than a per-thread device `malloc`
-        # that dominates the GPU adjoint. With several layers the loop survives and
-        # the malloc'd cache is back (see static_foreach in Operators.jl); a (edge,
-        # level) launch would avoid it. The `k <= nLevels` guard reproduces the exact active-level
-        # sum; a structured `if` (not an early `break`/`continue`) differentiates
-        # correctly under Enzyme reverse.
         @inbounds nLevels = maxLevelEdgeTop[iEdge]
-        for k in 1:nVertLevels
-            if k <= nLevels
-                @inbounds tendency[k, iEdge] += viscDel2[1] * (
-                    (div[k, iCell2]    - div[k, iCell1])    * dcEdgeInv -
-                    (relVort[k, iVertex2] - relVort[k, iVertex1]) * dvEdgeInv)
-            end
+        if k <= nLevels
+            @inbounds tendency[k, iEdge] += viscDel2[1] * (
+                (div[k, iCell2]    - div[k, iCell1])    * dcEdgeInv -
+                (relVort[k, iVertex2] - relVort[k, iVertex1]) * dvEdgeInv)
         end
     end
 end
