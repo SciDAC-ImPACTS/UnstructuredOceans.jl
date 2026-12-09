@@ -8,6 +8,11 @@ the host, device, UTC timestamp, git commit, Julia version, and thread count —
 results from many HPC nodes accumulate into one attributable table. By default
 only functional GPUs are swept; the CPU is opt-in.
 
+Run the commands below from the repository root with the `examples` environment,
+which provides BenchmarkTools, CairoMakie and the GPU/AD packages (the root
+environment does not). Instantiate it once with
+`julia --project=examples -e 'using Pkg; Pkg.instantiate()'`.
+
 ## Per-kernel benchmark (barotropic gyre)
 
 Times each individual forward-step kernel (thickness flux, divergence, relative
@@ -17,8 +22,8 @@ device `synchronize` inside the timed region so device execution — not launch
 latency — is measured:
 
 ```bash
-julia --project=. examples/barotropic_gyre/kernel_benchmark.jl
-julia examples/barotropic_gyre/plot_kernel_benchmark.jl   # -> kernel_benchmark.png
+julia --project=examples examples/barotropic_gyre/kernel_benchmark.jl
+julia --project=examples examples/barotropic_gyre/plot_kernel_benchmark.jl   # -> kernel_benchmark.png
 ```
 
 ![Per-kernel runtime versus mesh resolution](../assets/kernel_benchmark.png)
@@ -31,11 +36,11 @@ refinement quadruples the cell count):
 
 ```bash
 # forward model (I/O-free ocn_run_loop)
-julia --project=. examples/resolution_scaling_benchmark.jl
+julia --project=examples examples/resolution_scaling_benchmark.jl
 # checkpointed reverse-mode adjoint
-julia --project=. examples/resolution_scaling_ad_benchmark.jl
+julia --project=examples examples/resolution_scaling_ad_benchmark.jl
 # figures (need only CairoMakie + DelimitedFiles)
-julia examples/plot_resolution_scaling_benchmark.jl
+julia --project=examples examples/plot_resolution_scaling_benchmark.jl
 ```
 
 Select the problem family with the `RES_BENCH_PROBLEM` environment variable

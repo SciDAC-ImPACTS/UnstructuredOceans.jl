@@ -94,7 +94,7 @@ end
 
 """
     ocn_timestep(dt, Prog, Diag, Tend, Mesh, integrator;
-                 viscDel2=Mesh.HorzMesh.Edges.momentumDel2,
+                 viscDel2=nothing,
                  nthreads=DEFAULT_NTHREADS)
 
 Advance the prognostic state `Prog` in place by one step of size `dt`, using the
@@ -105,10 +105,11 @@ Each step recomputes diagnostics with `diagnostic_compute!`, evaluates the
 normal-velocity and layer-thickness tendencies, and updates the state via
 KernelAbstractions kernels. `dt` is a length-1 device array of seconds; keeping
 it on-device (rather than a host `Float64`) is what lets the update kernels be
-differentiated by Enzyme. `viscDel2` is the Laplacian viscosity (defaulting to
-the value stored on the mesh edges); threading it explicitly enables
-forward-mode AD with respect to viscosity. `nthreads` sets the kernel workgroup
-size. Returns `nothing`.
+differentiated by Enzyme. `viscDel2` is the Laplacian viscosity as a length-1
+device array; `nothing` (the default) uses the value stored on the mesh edges
+(`Mesh.HorzMesh.Edges.momentumDel2`), read where the mixing kernel is launched.
+Threading a separate array explicitly enables AD with respect to viscosity.
+`nthreads` sets the kernel workgroup size. Returns `nothing`.
 """
 function ocn_timestep(dt,
                       Prog::PrognosticVars,
@@ -118,7 +119,7 @@ function ocn_timestep(dt,
                       ::Type{RungeKutta4};
                       coriolis=UnstructuredOceans.NormalVelocity.linearCoriolis,
                       forcings=(UnstructuredOceans.NormalVelocity.WindForcing,),
-                      viscDel2=Mesh.HorzMesh.Edges.momentumDel2,
+                      viscDel2=nothing,
                       nthreads=DEFAULT_NTHREADS)
     backend = KernelAbstractions.get_backend(Prog.ssh[end])
 
@@ -229,7 +230,7 @@ function ocn_timestep(timestep,
                       ::Type{ForwardEuler};
                       coriolis=UnstructuredOceans.NormalVelocity.linearCoriolis,
                       forcings=(UnstructuredOceans.NormalVelocity.WindForcing,),
-                      viscDel2=Mesh.HorzMesh.Edges.momentumDel2,
+                      viscDel2=nothing,
                       nthreads=DEFAULT_NTHREADS)
     backend = KernelAbstractions.get_backend(Prog.ssh[end])
 

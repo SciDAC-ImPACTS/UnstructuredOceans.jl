@@ -281,5 +281,5 @@ scatter!(ax, df.dc, df.rmse_ssh;
 
 axislegend(ax; position = :lt)
 
-save("convergence.png", fig; px_per_unit = 3)   # ~300 dpi equivalent
+save(joinpath(@__DIR__, "convergence.png"), fig; px_per_unit = 3)   # ~300 dpi equivalent
 display(fig)

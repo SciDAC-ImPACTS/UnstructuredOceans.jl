@@ -13,7 +13,7 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
                                               Diag::DiagnosticVars,
                                               Mesh::Mesh,
                                               ::Type{Del2};
-                                              viscDel2=Mesh.HorzMesh.Edges.momentumDel2,
+                                              viscDel2=nothing,
                                               nthreads=DEFAULT_NTHREADS)
     backend = KA.get_backend(Tend.tendNormalVelocity)
 
@@ -26,6 +26,15 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
 
     @unpack tendNormalVelocity = Tend
     @unpack velocityDivCell, relativeVorticity = Diag
+
+    # `viscDel2 === nothing` -> the mesh viscosity, read here from the (inactive)
+    # mesh. Resolving it as a keyword default higher up the call chain made Enzyme
+    # reverse mode treat the mesh array as active with the primal as its shadow
+    # (make_zero aliases inactive mesh arrays), so dLoss/dν₂ was added into the
+    # model's viscosity during the reverse pass.
+    if viscDel2 === nothing
+        viscDel2 = Edges.momentumDel2
+    end
 
     kernel! = horizontal_momentum_mixing_del2(backend, nthreads)
     kernel!(tendNormalVelocity,

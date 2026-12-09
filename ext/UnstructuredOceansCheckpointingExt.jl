@@ -45,14 +45,34 @@ end
 # is inactive). `nsnaps` is the number of Revolve checkpoints to retain. Returns
 # the scalar loss. The reverse sweep is seeded analytically by `d_sumGPU = 1`: the
 # adjoint of sumGPU[1] = Σ ssh² is d_ssh = 2*ssh, applied by the kernel's reverse.
+#
+# The Laplacian viscosity defaults to `Mesh.HorzMesh.Edges.momentumDel2`. Mesh
+# types are inactive (UnstructuredOceansEnzymeExt), so the mesh's shadow is the
+# mesh itself and the viscosity adjoint would be accumulated INTO the primal
+# viscosity (corrupting it for the steps Revolve recomputes later and for every
+# later run in the same process). Always pass `viscDel2` explicitly with a
+# separate shadow: the caller's pair if both models carry distinct arrays (so
+# d_model.viscDel2 receives dLoss/dν₂), otherwise a copy of the mesh viscosity
+# with a zero shadow that is discarded.
+function _with_viscosity_shadow(model::OceanModel{TS}, d_model::OceanModel) where {TS}
+    ν, dν = model.viscDel2, d_model.viscDel2
+    if ν !== nothing && dν !== nothing && dν !== ν
+        return model, d_model
+    end
+    ν0 = copy(ν === nothing ? model.Mesh.HorzMesh.Edges.momentumDel2 : ν)
+    mk(M, ν_) = OceanModel(TS, M.Prog, M.Diag, M.Tend, M.Mesh, M.dt; viscDel2 = ν_)
+    return mk(model, ν0), mk(d_model, zero(ν0))
+end
+
 function UnstructuredOceans.ocn_run_loop_checkpointed!(model::OceanModel, d_model::OceanModel,
                                          nsteps::Int; mode = Enzyme.Reverse, nsnaps::Int = 4, verbose::Int = 0)
     backend  = KA.get_backend(model.Prog.ssh[end])
     sumGPU   = KA.zeros(backend, Float64, 1)
     d_sumGPU = KA.ones(backend, Float64, 1)   # seed d(loss)/d(loss) = 1
     scheme   = Revolve(nsnaps; verbose = verbose)
+    m, dm    = _with_viscosity_shadow(model, d_model)
     autodiff(mode, UnstructuredOceans.ocn_loss, Const,
-             Duplicated(model, d_model),
+             Duplicated(m, dm),
              Duplicated(sumGPU, d_sumGPU),
              Const(scheme),
              Const(nsteps))

@@ -320,8 +320,8 @@ results, exact = read_and_compare(out_fp, mesh_fp)
 # push!(df_list, log_error(results))
 fig = plot_fields(results, exact, res)
 display(fig)
-save("ssh_comparison_$(res).png", fig; px_per_unit = 2)
+save(joinpath(@__DIR__, "ssh_comparison_$(res).png"), fig; px_per_unit = 2)
 
 # %% Plot time-series
-nT = 100
+nT = min(100, NCDataset(ds -> length(ds["time"]), out_fp))   # output.nc may hold fewer frames
 animate_fields(out_fp, mesh_fp, joinpath(dir_, "animation.mp4"), nT)

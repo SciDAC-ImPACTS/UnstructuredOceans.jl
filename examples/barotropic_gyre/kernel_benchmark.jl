@@ -36,7 +36,7 @@
 # the same work, and mutating/accumulating kernels never drift toward Inf across samples.
 # The CSV reports the BenchmarkTools MINIMUM (least noise-contaminated) plus median/mean.
 #
-# Run with:  julia --project=. examples/barotropic_gyre/kernel_benchmark.jl
+# Run with:  julia --project=examples examples/barotropic_gyre/kernel_benchmark.jl
 #
 # Backends: the CPU and every functional CUDA (NVIDIA) or AMDGPU (AMD/ROCm) device
 # detected at startup are swept. This makes each output file directly comparable across

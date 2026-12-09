@@ -141,5 +141,5 @@ display(fig)
 
 # %% Animate time-series of SSH and normal velocity
 ts = read_timeseries(out_fp, mesh_fp)
-nT = 26
+nT = min(26, length(ts["time"]))   # output.nc may hold fewer frames
 animate_fields(ts, joinpath(@__DIR__, "animation.mp4"), nT)

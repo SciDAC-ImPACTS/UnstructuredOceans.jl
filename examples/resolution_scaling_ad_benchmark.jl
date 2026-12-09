@@ -4,7 +4,7 @@
 # Initialization and compilation are outside the timed region. Each BenchmarkTools
 # sample restores the initial state and clears Enzyme's shadows before running.
 #
-# Run: julia --project=. examples/resolution_scaling_ad_benchmark.jl
+# Run: julia --project=examples examples/resolution_scaling_ad_benchmark.jl
 #
 # Key overrides:
 #   RES_BENCH_PROBLEM=gyre|igw        RES_BENCH_BACKENDS=CUDA,AMD,CPU

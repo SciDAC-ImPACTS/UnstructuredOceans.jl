@@ -18,7 +18,7 @@ omega:
     config_do_restart: false
     config_start_time: 0001-01-01_00:00:00   # instant: YYYY-MM-DD_HH:MM:SS
     config_stop_time: none                    # set this OR run_duration
-    config_run_duration: 0020_00:00:00        # interval: DDDD_HH:MM:SS (20 days)
+    config_run_duration: 00730_00:00:00       # interval: DDDD_HH:MM:SS (730 days)
     config_calendar_type: noleap
   io:
     config_write_output_on_startup: true

@@ -16,7 +16,7 @@ include("wind_forcing.jl")
 
 """
     compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh;
-                                      coriolis=linearCoriolis, viscDel2=..., nthreads=...)
+                                      coriolis=linearCoriolis, viscDel2=nothing, nthreads=...)
 
 Assemble the normal-velocity tendency: pressure gradient + Coriolis/advection +
 lateral mixing + forcing. `coriolis` selects the momentum-advection scheme as a
@@ -25,7 +25,9 @@ lateral mixing + forcing. `coriolis` selects the momentum-advection scheme as a
 `vectorInvariant` (nonlinear ``q\\,\\mathbf{k}\\times(h\\mathbf{v})+\\nabla K``).
 `forcings` is a tuple of `AbstractForcing` types applied in order (default
 `(WindForcing,)`); each is dispatched to a `forcing_tendency!` method, so adding a
-forcing is a new type + method, not an edit here.
+forcing is a new type + method, not an edit here. `viscDel2` is the Laplacian
+viscosity as a length-1 device array; `nothing` (the default) means the mesh value
+`Mesh.HorzMesh.Edges.momentumDel2`.
 """
 function compute_normal_velocity_tendency!(Tend::TendencyVars,
                                         Prog::PrognosticVars,
@@ -33,7 +35,7 @@ function compute_normal_velocity_tendency!(Tend::TendencyVars,
                                         Mesh::Mesh;
                                         coriolis::Type{<:Coriolis}=linearCoriolis,
                                         forcings::Tuple=(WindForcing,),
-                                        viscDel2=Mesh.HorzMesh.Edges.momentumDel2,
+                                        viscDel2=nothing,
                                         nthreads=DEFAULT_NTHREADS)
     backend = KernelAbstractions.get_backend(Tend.tendNormalVelocity)
     nEdges = Mesh.HorzMesh.Edges.nEdges
