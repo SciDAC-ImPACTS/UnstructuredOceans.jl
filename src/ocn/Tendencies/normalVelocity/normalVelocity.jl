@@ -9,7 +9,7 @@ using UnPack
 using KernelAbstractions
 using UnstructuredOceans: TendencyVars, PrognosticVars, DiagnosticVars, Mesh, ZeroOutVector!,
             DivergenceOnCell!, CurlOnVertex!,
-            DEFAULT_NTHREADS, control_array
+            DEFAULT_NTHREADS, control_array, static_foreach, static_reduce
 
 # include tendency methods
 include("pressure_gradient.jl")

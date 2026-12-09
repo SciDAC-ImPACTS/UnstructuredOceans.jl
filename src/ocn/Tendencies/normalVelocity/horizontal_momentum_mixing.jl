@@ -81,9 +81,11 @@ end
         @inbounds @private dvEdgeInv = 1.0 / dvEdge[iEdge]
 
         # Static bound `nVertLevels` (a compile-time `Val`) instead of the runtime
-        # `maxLevelEdgeTop[iEdge]`: keeps Enzyme's reverse tape in registers rather
-        # than a per-thread device `malloc` (serialized global lock) that dominates
-        # the GPU adjoint. The `k <= nLevels` guard reproduces the exact active-level
+        # `maxLevelEdgeTop[iEdge]`: for one layer the loop disappears and Enzyme's
+        # reverse tape stays in registers rather than a per-thread device `malloc`
+        # that dominates the GPU adjoint. With several layers the loop survives and
+        # the malloc'd cache is back (see static_foreach in Operators.jl); a (edge,
+        # level) launch would avoid it. The `k <= nLevels` guard reproduces the exact active-level
         # sum; a structured `if` (not an early `break`/`continue`) differentiates
         # correctly under Enzyme reverse.
         @inbounds nLevels = maxLevelEdgeTop[iEdge]

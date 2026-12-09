@@ -84,7 +84,7 @@ function check_reconstructions()
     k! = NV.layer_thickness_vertex!(backend, UnstructuredOceans.DEFAULT_NTHREADS)
     k!(hv, layerThickness, DualCells.cellsOnVertex, DualCells.kiteAreasOnVertex,
        DualCells.areaTriangle, DualCells.vertexDegree, nVertices,
-       ndrange=(nVertices, nVertLevels))
+       Val(size(DualCells.cellsOnVertex, 1)), ndrange=(nVertices, nVertLevels))
     hv = Array(hv)
     # interior vertices (all 3 cells present) must recover the constant exactly
     interior = [v for v in 1:nVertices if all(DualCells.cellsOnVertex[:, v] .!= 0)]
@@ -112,7 +112,7 @@ function check_reconstructions()
     ke! = NV.kinetic_energy_cell!(backend, UnstructuredOceans.DEFAULT_NTHREADS)
     ke!(kez, uvel, PrimaryCells.nEdgesOnCell, PrimaryCells.edgesOnCell,
         Edges.dcEdge, Edges.dvEdge, PrimaryCells.areaCell, nCells,
-        ndrange=(nCells, nVertLevels))
+        Val(size(PrimaryCells.edgesOnCell, 1)), ndrange=(nCells, nVertLevels))
     @assert maximum(abs, Array(kez)) == 0.0 "KE of zero velocity must be zero"
     # KE of a UNIFORM flow U x̂ (edge-normal components u_e = U cos α_e) must be
     # ½U² on interior cells of a regular hex mesh, with the MPAS/Omega coefficient
@@ -123,7 +123,7 @@ function check_reconstructions()
     copyto!(uvel, repeat(reshape(ue, 1, nEdges), nVertLevels, 1))
     ke!(kez, uvel, PrimaryCells.nEdgesOnCell, PrimaryCells.edgesOnCell,
         Edges.dcEdge, Edges.dvEdge, PrimaryCells.areaCell, nCells,
-        ndrange=(nCells, nVertLevels))
+        Val(size(PrimaryCells.edgesOnCell, 1)), ndrange=(nCells, nVertLevels))
     kez = Array(kez)
     # interior cells: all edges present
     interior_c = [c for c in 1:nCells if all(PrimaryCells.edgesOnCell[1:PrimaryCells.nEdgesOnCell[c], c] .!= 0)]

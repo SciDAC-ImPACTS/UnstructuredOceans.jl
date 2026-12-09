@@ -107,11 +107,12 @@ function _vector_invariant!(Tend, Prog, Diag, Mesh, ::Val{withF};
     # 1. Reconstructions ------------------------------------------------------
     ke! = kinetic_energy_cell!(backend, nthreads)
     ke!(kineticEnergyCell, normalVelocity, nEdgesOnCell, edgesOnCell,
-        dcEdge, dvEdge, areaCell, nCells, ndrange=(nCells, nVertLevels))
+        dcEdge, dvEdge, areaCell, nCells, Val(size(edgesOnCell, 1)),
+        ndrange=(nCells, nVertLevels))
 
     hv! = layer_thickness_vertex!(backend, nthreads)
     hv!(layerThicknessVertex, layerThickness, cellsOnVertex, kiteAreasOnVertex,
-        areaTriangle, vertexDegree, nVertices, ndrange=(nVertices, nVertLevels))
+        areaTriangle, vertexDegree, nVertices, Val(size(cellsOnVertex, 1)), ndrange=(nVertices, nVertLevels))
 
     pv! = potential_vorticity_vertex!(backend, nthreads)
     pv!(potentialVorticityVertex, relativeVorticity, layerThicknessVertex, fᵛ,
@@ -121,7 +122,8 @@ function _vector_invariant!(Tend, Prog, Diag, Mesh, ::Val{withF};
     pvflux! = pv_flux_tendency_kernel!(backend, nthreads)
     pvflux!(tendNormalVelocity, thicknessFlux, potentialVorticityVertex,
             nEdgesOnEdge, edgesOnEdge, weightsOnEdge, verticesOnEdge,
-            boundaryEdge, maxLevelEdge.Top, ndrange=nEdges)
+            boundaryEdge, maxLevelEdge.Top, Val(size(edgesOnEdge, 2)), Val(nVertLevels),
+            ndrange=nEdges)
 
     # 3. Kinetic-energy gradient ---------------------------------------------
     keg! = kinetic_energy_gradient_kernel!(backend, nthreads)
@@ -142,19 +144,30 @@ end
                                       dcEdge,
                                       dvEdge,
                                       areaCell,
-                                      arrayLength)
+                                      arrayLength,
+                                      ::Val{maxEdges}) where {maxEdges}
     iCell, k = @index(Global, NTuple)
     if iCell < arrayLength + 1
         @inbounds invArea = 1.0 / areaCell[iCell]
-        acc = 0.0
-        @inbounds for i in 1:nEdgesOnCell[iCell]
-            iEdge = edgesOnCell[i, iCell]
-            u = normalVelocity[k, iEdge]
-            # K = (1/A) Σ ½(dc·dv) · ½u²  (MPAS-Ocean / Omega KineticAuxVars)
-            acc += 0.25 * dcEdge[iEdge] * dvEdge[iEdge] * u * u
-        end
+        @inbounds nEoC = nEdgesOnCell[iCell]
+        # K = (1/A) Σ ½(dc·dv) · ½u²  (MPAS-Ocean / Omega KineticAuxVars). The edge
+        # loop is unrolled over the static maxEdges with an `i <= nEdgesOnCell` guard
+        # (static_reduce): a runtime loop made Enzyme's augmented forward kernel
+        # device-malloc its cache in every thread. Same sum order as the loop.
+        acc = static_reduce(ke_cell_term, 0.0, Val(maxEdges), iCell, k, nEoC,
+                            normalVelocity, edgesOnCell, dcEdge, dvEdge)
         @inbounds kineticEnergyCell[k, iCell] = acc * invArea
     end
+end
+
+@inline function ke_cell_term(i, acc, iCell, k, nEoC, normalVelocity, edgesOnCell,
+                              dcEdge, dvEdge)
+    if i <= nEoC
+        @inbounds iEdge = edgesOnCell[i, iCell]
+        @inbounds u = normalVelocity[k, iEdge]
+        @inbounds acc += 0.25 * dcEdge[iEdge] * dvEdge[iEdge] * u * u
+    end
+    return acc
 end
 
 # Layer thickness interpolated to vertices via kite areas:
@@ -165,19 +178,27 @@ end
                                          kiteAreasOnVertex,
                                          areaTriangle,
                                          vertexDegree,
-                                         arrayLength)
+                                         arrayLength,
+                                         ::Val{maxDegree}) where {maxDegree}
     iVertex, k = @index(Global, NTuple)
     if iVertex < arrayLength + 1
         @inbounds invArea = 1.0 / areaTriangle[iVertex]
-        acc = 0.0
-        @inbounds for i in 1:vertexDegree
-            iCell = cellsOnVertex[i, iVertex]
-            if iCell != 0
-                acc += kiteAreasOnVertex[i, iVertex] * layerThickness[k, iCell]
-            end
-        end
+        # unrolled over the static maxDegree (= vertexDegree), see kinetic_energy_cell!
+        acc = static_reduce(hv_term, 0.0, Val(maxDegree), iVertex, k, vertexDegree,
+                            layerThickness, cellsOnVertex, kiteAreasOnVertex)
         @inbounds layerThicknessVertex[k, iVertex] = acc * invArea
     end
+end
+
+@inline function hv_term(i, acc, iVertex, k, vertexDegree, layerThickness, cellsOnVertex,
+                         kiteAreasOnVertex)
+    if i <= vertexDegree
+        @inbounds iCell = cellsOnVertex[i, iVertex]
+        if iCell != 0
+            @inbounds acc += kiteAreasOnVertex[i, iVertex] * layerThickness[k, iCell]
+        end
+    end
+    return acc
 end
 
 # Potential vorticity at vertices: q_v = (f_v + ζ_v) / h_v. Guard the boundary
@@ -215,30 +236,53 @@ end
                                           weightsOnEdge,
                                           verticesOnEdge,
                                           boundaryEdge,
-                                          maxLevelEdgeTop)
+                                          maxLevelEdgeTop,
+                                          ::Val{maxEdgesOnEdge},
+                                          ::Val{nVertLevels}) where {maxEdgesOnEdge, nVertLevels}
     iEdge = @index(Global, Linear)
 
-    @inbounds nLevels = boundaryEdge[iEdge] == 1 ? 0 : maxLevelEdgeTop[iEdge]
+    @inbounds mlt = maxLevelEdgeTop[iEdge]
+    @inbounds nLevels = boundaryEdge[iEdge] == 1 ? zero(mlt) : mlt
+    @inbounds nEoE = nEdgesOnEdge[iEdge]
     @inbounds v1 = verticesOnEdge[1, iEdge]
     @inbounds v2 = verticesOnEdge[2, iEdge]
 
-    @inbounds for i in 1:nEdgesOnEdge[iEdge]
-        eoe = edgesOnEdge[iEdge, i]
+    # Neighbour loop unrolled at compile time over maxEdgesOnEdge with an
+    # `i <= nEdgesOnEdge` guard, vertical loop over the static nVertLevels with a
+    # `k <= nLevels` guard: no loop is left for Enzyme to cache (a runtime-bound loop
+    # made the augmented forward kernel device-malloc a cache in every thread, see
+    # static_foreach). Same operations in the same order as the runtime loops.
+    static_foreach(pv_flux_neighbour!, Val(maxEdgesOnEdge), iEdge, nEoE, nLevels, v1, v2,
+                   tendency, thicknessFlux, potentialVorticityVertex, edgesOnEdge,
+                   weightsOnEdge, verticesOnEdge, Val(nVertLevels))
+end
+
+# Neighbour i of edge iEdge in pv_flux_tendency_kernel! (unrolled by static_foreach;
+# every array is an argument, see static_foreach).
+@inline function pv_flux_neighbour!(i, iEdge, nEoE, nLevels, v1, v2, tendency,
+                                    thicknessFlux, potentialVorticityVertex, edgesOnEdge,
+                                    weightsOnEdge, verticesOnEdge,
+                                    ::Val{nVertLevels}) where {nVertLevels}
+    if i <= nEoE
+        @inbounds eoe = edgesOnEdge[iEdge, i]
         # Structured branch (not `continue`) for Enzyme reverse-mode correctness,
         # and to avoid index-0 loads on boundary edges (see coriolis kernel note).
         if eoe != 0
             @inbounds w    = weightsOnEdge[iEdge, i]
             @inbounds ve1  = verticesOnEdge[1, eoe]
             @inbounds ve2  = verticesOnEdge[2, eoe]
-            @inbounds for k in 1:nLevels
-                # edge PV = mean of its two vertices; q̄ = mean of the two edges'
-                q_e  = 0.5 * (potentialVorticityVertex[k, v1]  + potentialVorticityVertex[k, v2])
-                q_ep = 0.5 * (potentialVorticityVertex[k, ve1] + potentialVorticityVertex[k, ve2])
-                qbar = 0.5 * (q_e + q_ep)
-                tendency[k, iEdge] += w * thicknessFlux[k, eoe] * qbar
+            @inbounds for k in 1:nVertLevels
+                if k <= nLevels
+                    # edge PV = mean of its two vertices; q̄ = mean of the two edges'
+                    q_e  = 0.5 * (potentialVorticityVertex[k, v1]  + potentialVorticityVertex[k, v2])
+                    q_ep = 0.5 * (potentialVorticityVertex[k, ve1] + potentialVorticityVertex[k, ve2])
+                    qbar = 0.5 * (q_e + q_ep)
+                    tendency[k, iEdge] += w * thicknessFlux[k, eoe] * qbar
+                end
             end
         end
     end
+    return nothing
 end
 
 # Kinetic-energy gradient: tend[e] -= (K_{c2} - K_{c1}) / dc_e. Same structure as
