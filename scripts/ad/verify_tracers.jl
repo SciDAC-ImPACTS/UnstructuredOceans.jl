@@ -172,8 +172,24 @@ function verify(DIR, NSTEPS, NSNAPS, OUT, TRNAME)
             epsl = (1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6, 3e-7, 1e-7)
             emin = parse(Float64, get(ENV, "VT_EPS_MIN", fct ? "1e-9" : "1e-7"))
             epsl = (epsl..., filter(e -> e >= emin * (1 - 1e-12), (3e-8, 1e-8, 3e-9, 1e-9))...)
-            r = taylor_control(m0, dms[lname], c, NSTEPS, loss, rng; label="$lname, $dk", d=d, Jfun=Jfun,
+            vals = Float64[]
+            Jrec = m -> (v = Jfun(m); push!(vals, first(v)); v)
+            r = taylor_control(m0, dms[lname], c, NSTEPS, loss, rng; label="$lname, $dk", d=d, Jfun=Jrec,
                                eps=epsl)
+            # Where the log flags a switch at every ε, also judge the same J values
+            # ignoring the log (no new runs): if they still fall as ε² (or agree
+            # with the gradient to fd_rtol), the flagged switches do not move J
+            # beyond the noise at those ε (status_nolog).
+            st_nolog = r.status
+            if fct && r.status === :switched
+                ne = length(r.eps)
+                noise = (1e-10, 7e-11, 5e-11, 3e-11, 2e-11, 1e-11)
+                cache = Dict{Float64, Float64}(zip((r.eps..., noise...), vals[2:ne+7]))
+                gd = sum(control_grad(dms[lname], c) .* d)
+                r2 = ADTracers.ADPolaris.ADCheck.taylor_test(ε -> cache[ε], vals[1], gd; eps=r.eps,
+                        noise_eps=noise, label="$lname, $dk, d/d $(c.name), ignoring the switch log")
+                st_nolog = r2.status
+            end
             sw = [q[1] for q in cnt]
             if fct
                 # calls: J(0), then the Taylor ε, then the noise steps (then central differences)
@@ -185,11 +201,13 @@ function verify(DIR, NSTEPS, NSNAPS, OUT, TRNAME)
                 @printf("  largest ε without a limiter switch: %s\n", isempty(clean) ? "none" : @sprintf("%.1e", maximum(clean)))
             end
             R["taylor"][(lname, c.name, dk)] = (status=r.status, slope=r.slope, pass=r.pass,
-                                                testable=r.testable, eps=r.eps, rem=r.rem, switches=cnt)
+                                                testable=r.testable, eps=r.eps, rem=r.rem, switches=cnt,
+                                                status_nolog=st_nolog)
         end
         println("TAYLOR SUMMARY")
         for ((ln, cn, dk), s) in sort(collect(R["taylor"]); by=first)
-            @printf("  %-8s %-34s %-6s %s%s\n", ln, cn, dk, s.status, isnan(s.slope) ? "" : @sprintf(" (%.2f)", s.slope))
+            @printf("  %-8s %-34s %-6s %s%s%s\n", ln, cn, dk, s.status, isnan(s.slope) ? "" : @sprintf(" (%.2f)", s.slope),
+                    s.status === :switched ? " [ignoring the log: $(s.status_nolog)]" : "")
         end
         println("TAYLOR failures: ", count(v -> v.testable && !v.pass, values(R["taylor"])))
         flush(stdout)
