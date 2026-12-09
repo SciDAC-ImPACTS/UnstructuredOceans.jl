@@ -448,20 +448,21 @@ function TT.horizontal_tracer_advection!(Tend, Prog, Diag, Mesh, dt, ::Type{Logg
     TT.tracer_hprov!(backend, nthreads)(
         S.hProv, S.hProvInv, h, F, PrimaryCells.nEdgesOnCell, PrimaryCells.edgesOnCell,
         PrimaryCells.edgeSignOnCell, Edges.dvEdge, PrimaryCells.areaCell, dt, VNV, VME,
-        ndrange=nC)
+        ndrange=(nC, Mesh.VertMesh.nVertLevels))
+    nV = Mesh.VertMesh.nVertLevels
     TT.fct_minmax!(backend, nthreads)(
         S.tracerMin, S.tracerMax, tracers, PrimaryCells.nEdgesOnCell, PrimaryCells.cellsOnCell,
-        VNT, VNV, VME, ndrange=nC)
+        VNT, VME, ndrange=(nC, nV))
     TT.fct_edge_flux!(backend, nthreads)(
         S.hoFlux, S.loFlux, tracers, F, Edges.cellsOnEdge, Edges.boundaryEdge, Edges.dvEdge,
         T.nAdvCellsForEdge, T.advCellsForEdge, T.advCoefs, T.advCoefs3rd,
-        T.advMaskHighOrder, T.coef3rd, VNT, VNV, Val(size(T.advCellsForEdge, 1)),
-        ndrange=nE)
+        T.advMaskHighOrder, T.coef3rd, VNT, Val(size(T.advCellsForEdge, 1)),
+        ndrange=(nE, nV))
     TT.fct_flux_in_out!(backend, nthreads)(
         S.work, S.flxIn, S.flxOut, tracers, h, S.hProvInv, S.loFlux, S.hoFlux,
         S.tracerMin, S.tracerMax, PrimaryCells.nEdgesOnCell, PrimaryCells.edgesOnCell,
         PrimaryCells.edgeSignOnCell, PrimaryCells.areaCell, Edges.boundaryEdge, dt,
-        VNT, VNV, VME, ndrange=nC)
+        VNT, VME, ndrange=(nC, nV))
     if SLOG[] !== nothing
         KA.synchronize(backend)
         _logsig!(_horz_codes(SLOG[].ltr, _h(tracers), _h(S.hoFlux), _h(S.flxIn), _h(S.flxOut),
@@ -470,11 +471,11 @@ function TT.horizontal_tracer_advection!(Tend, Prog, Diag, Mesh, dt, ::Type{Logg
     end
     TT.fct_rescale!(backend, nthreads)(
         S.hoFlux, S.flxIn, S.flxOut, Edges.cellsOnEdge, Edges.boundaryEdge, VNT, VNV,
-        ndrange=nE)
+        ndrange=(nE, nV))
     TT.fct_accumulate!(backend, nthreads)(
         tend, S.work, S.hoFlux, PrimaryCells.nEdgesOnCell, PrimaryCells.edgesOnCell,
         PrimaryCells.edgeSignOnCell, PrimaryCells.areaCell, Edges.boundaryEdge,
-        VNT, VNV, VME, ndrange=nC)
+        VNT, VME, ndrange=(nC, nV))
     return nothing
 end
 
