@@ -19,6 +19,7 @@
 #
 #   julia --project=<env> scripts/ad/verify_tracers.jl <cpu|cuda> <dir>:<nsteps>:<nsnaps>:<out.jls>:<tracer> ...
 # Env: VT_MODES (default "timing,taylor,dot,linear,backward"; also "bitwise"),
+# VT_EPS_MIN (smallest Taylor step, default 1e-9 with FCT, else 1e-7),
 # VT_LOSSES, VT_CONTROLS (comma lists of names to keep), VT_DIRS (Taylor
 # directions, default "random,shape"), VT_NOGRAD=1 (skip the per-loss adjoints;
 # with modes that do not need them), VA_HEAP_GIB (GPU malloc heap, GiB).
@@ -166,7 +167,13 @@ function verify(DIR, NSTEPS, NSNAPS, OUT, TRNAME)
             else
                 m -> ocn_loss_value(m, NSTEPS; loss=loss)
             end
-            r = taylor_control(m0, dms[lname], c, NSTEPS, loss, rng; label="$lname, $dk", d=d, Jfun=Jfun)
+            # with FCT the branch switches of long runs only vanish at small ε:
+            # extend the steps to VT_EPS_MIN (default 1e-9; the noise steps are smaller)
+            epsl = (1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6, 3e-7, 1e-7)
+            emin = parse(Float64, get(ENV, "VT_EPS_MIN", fct ? "1e-9" : "1e-7"))
+            epsl = (epsl..., filter(e -> e >= emin * (1 - 1e-12), (3e-8, 1e-8, 3e-9, 1e-9))...)
+            r = taylor_control(m0, dms[lname], c, NSTEPS, loss, rng; label="$lname, $dk", d=d, Jfun=Jfun,
+                               eps=epsl)
             sw = [q[1] for q in cnt]
             if fct
                 # calls: J(0), then the Taylor ε, then the noise steps (then central differences)

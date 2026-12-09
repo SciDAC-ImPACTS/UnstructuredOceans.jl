@@ -493,15 +493,51 @@ const SW_TIE_REL = 1e-12
 const SW_FLUX_REL = 1e-8
 const SW_FACTOR_TOL = 1e-6
 
+# The local max (min) of a cell enters J only through its in (out) factor, and
+# only where that factor is unclamped and is the one the rescaling of some edge
+# with a significant antidiffusive flux picks: `_pick!` marks those (rmax, rmin),
+# and the neighbour choice of the max (min) is recorded only there (elsewhere a
+# change of the argmax is no branch of J; recording it everywhere made the log
+# flip with the clamp guard in flat regions).
+function _pick!(rmax, rmin, li, k, f, sl, a, b, ca, cb, amax, bmax)
+    # factors a (cell ca; a max factor if amax) and b (cell cb), sl = _sel(a, b)
+    if sl != 2 && _reg(a) == 1
+        amax ? (rmax[li, k, ca] = true) : (rmin[li, k, ca] = true)
+    end
+    if sl != 1 && _reg(b) == 1
+        bmax ? (rmax[li, k, cb] = true) : (rmin[li, k, cb] = true)
+    end
+    return nothing
+end
+
 function _horz_codes(ltr, tr, hi, fin, fout, F, nEoC, coc, coe, bnd)
     nV, nC = size(tr, 2), size(tr, 3)
     nE = size(hi, 3)
+    nl = length(ltr)
     tieτ = SW_TIE_REL * maximum(l -> maximum(abs, view(tr, l, :, :)), ltr)
     fluxτ = SW_FLUX_REL * maximum(l -> maximum(abs, view(hi, l, :, :)), ltr)
-    sig = Vector{UInt16}(undef, length(ltr) * nV * (nC + nE))
-    j = 0
+    sig = Vector{UInt16}(undef, nl * nV * (nC + nE))
+    rmax = falses(nl, nV, nC); rmin = falses(nl, nV, nC)
+    # edges: sign of the antidiffusive flux, the two scale factors fct_rescale!
+    # compares (their clamp regimes and which is smaller), sign of the thickness flux
+    j = nl * nV * nC
+    @inbounds for e in 1:nE, k in 1:nV, (li, l) in enumerate(ltr)
+        j += 1
+        f = hi[l, k, e]
+        if bnd[e] == 1 || abs(f) <= fluxτ
+            sig[j] = 0
+            continue
+        end
+        c1 = coe[1, e]; c2 = coe[2, e]
+        # f > 0: min(fout[c1], fin[c2]); f < 0: min(fin[c1], fout[c2])
+        a, b = f > 0 ? (fout[l, k, c1], fin[l, k, c2]) : (fin[l, k, c1], fout[l, k, c2])
+        sl = _sel(a, b)
+        _pick!(rmax, rmin, li, k, f, sl, a, b, c1, c2, f < 0, f > 0)
+        sig[j] = UInt16(1 + _sgn(f) + 3 * sl + 9 * _sgn(F[k, e]) + 27 * _reg(sl == 2 ? b : a))
+    end
     # cells: which neighbour gives the local max and min (fct_minmax!), or a tie
-    @inbounds for c in 1:nC, k in 1:nV, l in ltr
+    j = 0
+    @inbounds for c in 1:nC, k in 1:nV, (li, l) in enumerate(ltr)
         t0 = tr[l, k, c]
         vmax = t0; imax = 0; tmax = false
         vmin = t0; imin = 0; tmin = false
@@ -520,26 +556,10 @@ function _horz_codes(ltr, tr, hi, fin, fout, F, nEoC, coc, coe, bnd)
                 tmin = true; vmin = min(v, vmin)
             end
         end
-        cmax = tmax ? 15 : imax; cmin = tmin ? 15 : imin
-        # the max (min) enters J only through an unclamped in (out) factor
-        _reg(fin[l, k, c]) == 1 || (cmax = 14)
-        _reg(fout[l, k, c]) == 1 || (cmin = 14)
+        cmax = rmax[li, k, c] ? (tmax ? 15 : imax) : 14
+        cmin = rmin[li, k, c] ? (tmin ? 15 : imin) : 14
         j += 1
         sig[j] = UInt16(1 + cmax + 16 * cmin)
-    end
-    # edges: sign of the antidiffusive flux, the two scale factors fct_rescale!
-    # compares (their clamp regimes and which is smaller), sign of the thickness flux
-    @inbounds for e in 1:nE, k in 1:nV, l in ltr
-        j += 1
-        f = hi[l, k, e]
-        if bnd[e] == 1 || abs(f) <= fluxτ
-            sig[j] = 0
-            continue
-        end
-        c1 = coe[1, e]; c2 = coe[2, e]
-        a, b = f > 0 ? (fout[l, k, c1], fin[l, k, c2]) : (fin[l, k, c1], fout[l, k, c2])
-        sl = _sel(a, b)
-        sig[j] = UInt16(1 + _sgn(f) + 3 * sl + 9 * _sgn(F[k, e]) + 27 * _reg(sl == 2 ? b : a))
     end
     return sig
 end
@@ -559,44 +579,55 @@ end
 
 function _vert_codes(ltr, tr, flx, w, fin, fout)
     nV, nC = size(tr, 2), size(tr, 3)
+    nl = length(ltr)
     tieτ = SW_TIE_REL * maximum(l -> maximum(abs, view(tr, l, :, :)), ltr)
     fluxτ = SW_FLUX_REL * maximum(l -> maximum(abs, view(flx, l, :, :)), ltr)
-    sig = Vector{UInt16}(undef, length(ltr) * nV * nC)
+    sig = Vector{UInt16}(undef, nl * nV * nC)
+    # interface k (top of layer k), if its antidiffusive flux is significant: its
+    # sign, the two factors the rescaling compares (regimes, the smaller), the
+    # sign of w (upwind and third-order branches); marks the max/min that matter
+    code_i = zeros(Int, nl, nV, nC)
+    rmax = falses(nl, nV, 1); rmin = falses(nl, nV, 1)
     j = 0
-    @inbounds for c in 1:nC, k in 1:nV, l in ltr
-        # the column max/min over layers k-1, k, k+1 (vert_fct_tend!), or a tie
-        t = tr[l, k, c]
-        smax = 0; smin = 0; vmax = t; vmin = t
-        for (kk, code) in ((k - 1, 1), (k + 1, 2))
-            (kk < 1 || kk > nV) && continue
-            v = tr[l, kk, c]
-            if v > vmax + tieτ
-                vmax = v; smax = code
-            elseif v >= vmax - tieτ
-                smax = 3; vmax = max(v, vmax)
-            end
-            if v < vmin - tieτ
-                vmin = v; smin = code
-            elseif v <= vmin + tieτ
-                smin = 3; vmin = min(v, vmin)
-            end
-        end
-        _reg(fin[l, k, c]) == 1 || (smax = 0)
-        _reg(fout[l, k, c]) == 1 || (smin = 0)
-        # interface k (top of layer k), if its antidiffusive flux is significant:
-        # its sign, the two factors the rescaling compares (regimes, the smaller),
-        # the sign of w (upwind and third-order branches)
-        code_i = 0
-        if k >= 2
+    @inbounds for c in 1:nC
+        fill!(rmax, false); fill!(rmin, false)
+        for k in 2:nV, (li, l) in enumerate(ltr)
             f = flx[l, k, c]
-            if abs(f) > fluxτ
-                a, b = f > 0 ? (fout[l, k, c], fin[l, k - 1, c]) : (fout[l, k - 1, c], fin[l, k, c])
-                sl = _sel(a, b)
-                code_i = 1 + _sgn(f) + 3 * sl + 9 * _sgn(w[k, c]) + 27 * _reg(sl == 2 ? b : a)
+            abs(f) > fluxτ || continue
+            # f > 0: min(fout[k], fin[k-1]); f < 0: min(fout[k-1], fin[k])
+            a, b = f > 0 ? (fout[l, k, c], fin[l, k - 1, c]) : (fout[l, k - 1, c], fin[l, k, c])
+            sl = _sel(a, b)
+            if sl != 2 && _reg(a) == 1
+                rmin[li, f > 0 ? k : k - 1, 1] = true
             end
+            if sl != 1 && _reg(b) == 1
+                rmax[li, f > 0 ? k - 1 : k, 1] = true
+            end
+            code_i[li, k, c] = 1 + _sgn(f) + 3 * sl + 9 * _sgn(w[k, c]) + 27 * _reg(sl == 2 ? b : a)
         end
-        j += 1
-        sig[j] = UInt16(1 + smax + 4 * smin + 16 * code_i)
+        for k in 1:nV, (li, l) in enumerate(ltr)
+            # the column max/min over layers k-1, k, k+1 (vert_fct_tend!), or a tie
+            t = tr[l, k, c]
+            smax = 0; smin = 0; vmax = t; vmin = t
+            for (kk, code) in ((k - 1, 1), (k + 1, 2))
+                (kk < 1 || kk > nV) && continue
+                v = tr[l, kk, c]
+                if v > vmax + tieτ
+                    vmax = v; smax = code
+                elseif v >= vmax - tieτ
+                    smax = 3; vmax = max(v, vmax)
+                end
+                if v < vmin - tieτ
+                    vmin = v; smin = code
+                elseif v <= vmin + tieτ
+                    smin = 3; vmin = min(v, vmin)
+                end
+            end
+            rmax[li, k, 1] || (smax = 0)
+            rmin[li, k, 1] || (smin = 0)
+            j += 1
+            sig[j] = UInt16(1 + smax + 4 * smin + 16 * code_i[li, k, c])
+        end
     end
     return sig
 end

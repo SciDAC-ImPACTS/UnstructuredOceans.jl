@@ -85,6 +85,12 @@ for (lbl, dir, yml, nsteps, trname) in TRCONFIGS
         rad = sphere ? 0.35 * Rs : 0.125 * (maximum(x) - minimum(x))
         a, b, res = corr_relation(m0, l, 5)
         corr = (res < 1e-12 && abs(a) > 1e-3) ? (l, 5, a, b) : nothing
+        # base state exactly on the relation: the tied control sets both tracers,
+        # and its J(0) must reproduce the recorded base run (no switch)
+        if corr !== nothing
+            cc0 = CorrControl("tied", l, 5, a, b, control_value(m0, tracer_control(l)))
+            m0 = set_control!(m0, cc0, cc0.x0)
+        end
         losses, _ = tracer_losses(m0, nsteps, l; region_radius=rad, corr=corr)
 
         # checkpointed vs plain reverse mode, every shadow array
