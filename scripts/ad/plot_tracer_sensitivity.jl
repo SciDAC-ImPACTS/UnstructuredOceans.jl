@@ -46,9 +46,23 @@ for (i, (what, f, cmap, sym)) in enumerate(fields)
     r, c = divrem(i - 1, 2)
     ax = Axis(fig[r + 1, 2c + 1]; title=what, xlabel=xl, ylabel=yl)
     v = get(f)
+    # symmetric (sensitivity) panels: colour range at the 98th percentile of |v|,
+    # so that a few cells at limiter kinks (FCT) do not hide the pattern; values
+    # beyond it are drawn in the end colours (clipped count in the title)
     lim = max(maximum(abs, v), floatmin())
+    ttl = what
+    if sym
+        a = sort(abs.(vec(v))); q = a[clamp(ceil(Int, 0.98 * length(a)), 1, length(a))]
+        if q > 0 && q < lim / 3
+            ttl = "$what (clipped at ±$(round(q; sigdigits=2)): $(count(>(q), a)) cells, max $(round(lim; sigdigits=2)))"
+            lim = q
+        end
+    end
+    ax.title = ttl
     cr = sym ? (-lim, lim) : (minimum(v), max(maximum(v), minimum(v) + 1e-12))
-    sc = scatter!(ax, px, py; color=v, colormap=cmap, colorrange=cr, markersize=ms, marker=:rect)
+    sc = scatter!(ax, px, py; color=v, colormap=cmap, colorrange=cr, markersize=ms, marker=:rect,
+                  highclip=sym ? last(Makie.to_colormap(cmap)) : nothing,
+                  lowclip=sym ? first(Makie.to_colormap(cmap)) : nothing)
     Colorbar(fig[r + 1, 2c + 2], sc)
 end
 save(OUT, fig)
