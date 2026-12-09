@@ -18,6 +18,12 @@ fwd = maximum(rel(A["final"][k], B["final"][k]) for k in ("ssh", "u", "h"))
 @printf("forward (%d steps): ssh %.2e, u %.2e, h %.2e (max %.2e)\n", A["nsteps"],
         rel(A["final"]["ssh"], B["final"]["ssh"]), rel(A["final"]["u"], B["final"]["u"]),
         rel(A["final"]["h"], B["final"]["h"]), fwd)
+# tracers (verify_tracers.jl outputs): reported, and included in the tolerance
+if haskey(A["final"], "tr") && haskey(B["final"], "tr")
+    rtr = rel(A["final"]["tr"], B["final"]["tr"])
+    @printf("  tracers %.2e\n", rtr)
+    global fwd = max(fwd, rtr)
+end
 tol = max(1e3 * fwd, 1e-10)
 worst = 0.0; nflag = 0
 for (l, gA) in sort(collect(A["grad"]); by=first)

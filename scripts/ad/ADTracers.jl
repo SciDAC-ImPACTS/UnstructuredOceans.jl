@@ -224,17 +224,21 @@ state: the departure of tracer `lb` from the nonlinear relation it starts in
 with tracer `la` (sphere_transport correlated_tracers_2d: φ₃ = -0.8 φ₂² + 0.9,
 Lauritzen & Thuburn 2012), a measure of the numerical mixing.
 """
-struct CorrMix{LA, LB, W} <: UO.AbstractLoss
+struct CorrMix{LA, LB, W, V} <: UO.AbstractLoss
     w::W
-    a::Float64
+    ab::V      # [a, b] on the device: a Float64 kernel argument would be Active,
+    a::Float64 # which Enzyme does not support for GPU kernels
     b::Float64
 end
-CorrMix(w, a, b, la::Integer, lb::Integer) = CorrMix{Int(la), Int(lb), typeof(w)}(w, a, b)
+function CorrMix(w, a, b, la::Integer, lb::Integer)
+    ab = similar(w, 2); copyto!(ab, [a, b])
+    return CorrMix{Int(la), Int(lb), typeof(w), typeof(ab)}(w, ab, a, b)
+end
 
-@kernel function loss_corrmix!(acc, tr, w, a, b, ::Val{LA}, ::Val{LB}, nV, nC) where {LA, LB}
+@kernel function loss_corrmix!(acc, tr, w, ab, ::Val{LA}, ::Val{LB}, nV, nC) where {LA, LB}
     @inbounds for c = 1:nC
         for k = 1:nV
-            d = tr[LB, k, c] - (a * tr[LA, k, c] * tr[LA, k, c] + b)
+            d = tr[LB, k, c] - (ab[1] * tr[LA, k, c] * tr[LA, k, c] + ab[2])
             acc[1] = acc[1] + w[k, c] * d * d
         end
     end
@@ -243,7 +247,7 @@ end
 function UO.ocn_loss!(acc, loss::CorrMix{LA, LB}, model) where {LA, LB}
     tr = model.Prog.tracers[end]
     nV, nC = size(tr, 2), size(tr, 3)
-    loss_corrmix!(KA.get_backend(tr), 1)(acc, tr, loss.w, loss.a, loss.b, Val(LA), Val(LB),
+    loss_corrmix!(KA.get_backend(tr), 1)(acc, tr, loss.w, loss.ab, Val(LA), Val(LB),
                                          nV, nC, ndrange=1)
     return nothing
 end
