@@ -311,19 +311,24 @@ end
 _copy!(dst, src, nthreads) = (ol_copy!(KA.get_backend(dst), nthreads)(dst, src, ndrange=length(dst)); dst)
 _zero!(dst, nthreads) = (ol_zero!(KA.get_backend(dst), nthreads)(dst, ndrange=length(dst)); dst)
 
+# Kernel layout (GPU performance, forward and Enzyme reverse mode): kernels whose
+# levels are independent run one thread per (level, column) (`ndrange = (N,
+# nColumns)`, workgroups `column_wg(N)`); kernels with a column recurrence or a
+# column sum keep one thread per column. No loop is left in a kernel: neighbour
+# loops and the level loops of the per-column kernels are unrolled at compile
+# time (static_reduce / static_foreach), because a loop that survives into Enzyme
+# gets a device-malloc'd cache in every thread of the reverse kernels. Every
+# output gets the same operations in the same order as in the former per-column
+# loops (forward results bitwise unchanged).
+
 # PseudoThicknessAuxVars::computeVarsOnEdge (FluxThickEdgeOption::Center)
 @kernel function ol_edge_thickness!(meanH, fluxH, h, cellsOnEdge,
                                     minLEB, maxLET, ::Val{N}) where {N}
-    e = @index(Global, Linear)
-    @inbounds begin
+    k, e = @index(Global, NTuple)
+    @inbounds if k >= minLEB[e] && k <= maxLET[e]
         c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
-        kmin = minLEB[e]; kmax = maxLET[e]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                meanH[k, e] = 0.5 * (h[k, c0] + h[k, c1])
-                fluxH[k, e] = 0.5 * (h[k, c0] + h[k, c1])
-            end
-        end
+        meanH[k, e] = 0.5 * (h[k, c0] + h[k, c1])
+        fluxH[k, e] = 0.5 * (h[k, c0] + h[k, c1])
     end
 end
 
@@ -332,49 +337,45 @@ end
                              dvEdge, dcEdge, areaCell,
                              minLC, maxLC, minLEB, maxLET,
                              ::Val{N}, ::Val{ME}) where {N, ME}
-    c = @index(Global, Linear)
-    @inbounds begin
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
         invA = 1.0 / areaCell[c]
-        kmin = minLC[c]; kmax = maxLC[c]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                acc = 0.0
-                for j in 1:ME
-                    if j <= nEdgesOnCell[c]
-                        e = edgesOnCell[j, c]
-                        areaEdge = 0.5 * dvEdge[e] * dcEdge[e]
-                        acc += areaEdge * 0.5 * invA * u[k, e] * u[k, e]
-                    end
-                end
-                ke[k, c] = acc
-            end
-        end
+        ke[k, c] = static_reduce(ol_ke_term, 0.0, Val(ME), c, k, nEdgesOnCell[c], edgesOnCell,
+                                 dvEdge, dcEdge, invA, u)
     end
+end
+
+@inline function ol_ke_term(j, acc, c, k, nE, edgesOnCell, dvEdge, dcEdge, invA, u)
+    @inbounds if j <= nE
+        e = edgesOnCell[j, c]
+        areaEdge = 0.5 * dvEdge[e] * dcEdge[e]
+        acc += areaEdge * 0.5 * invA * u[k, e] * u[k, e]
+    end
+    return acc
 end
 
 # CoriolisAccelerationOnEdge (2-D form): Tend = Base + sum_j W f u
 @kernel function ol_coriolis!(tend, base, u, fEdge,
                               nEdgesOnEdge, edgesOnEdge, weightsOnEdge,
                               minLEB, maxLET, ::Val{N}, ::Val{ME}) where {N, ME}
-    e = @index(Global, Linear)
-    @inbounds begin
-        kmin = minLEB[e]; kmax = maxLET[e]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                acc = 0.0
-                for j in 1:ME
-                    if j <= nEdgesOnEdge[e]
-                        je = edgesOnEdge[e, j]
-                        acc += weightsOnEdge[e, j] * u[k, je] * fEdge[je]
-                    end
-                end
-                tend[k, e] = base[k, e] + acc
-            end
-        end
+    k, e = @index(Global, NTuple)
+    @inbounds if k >= minLEB[e] && k <= maxLET[e]
+        acc = static_reduce(ol_cor_term, 0.0, Val(ME), e, k, nEdgesOnEdge[e], edgesOnEdge,
+                            weightsOnEdge, u, fEdge)
+        tend[k, e] = base[k, e] + acc
     end
 end
 
+@inline function ol_cor_term(j, acc, e, k, n, edgesOnEdge, weightsOnEdge, u, fEdge)
+    @inbounds if j <= n
+        je = edgesOnEdge[e, j]
+        acc += weightsOnEdge[e, j] * u[k, je] * fEdge[je]
+    end
+    return acc
+end
+
 # SplitExplicitRK2Stepper::updateBaroclinicVelocityWithBarotropicForcing
+# (one thread per edge: the column sums, then the update)
 @kernel function ol_bcl_update!(uBclNext, btrForcing, uBclCur, iterTend,
                                 meanH, minLEB, maxLET, dt,
                                 ::Val{N}) where {N}
@@ -386,41 +387,53 @@ end
         halfDt = 0.5 * dts
         forcing = 0.0
         if kmax >= kmin
-            thick = 0.0
-            flux = 0.0
-            for k in 1:N
-                if k >= kmin && k <= kmax
-                    te = meanH[k, e]
-                    prov = uBclCur[k, e] + dts * iterTend[k, e]
-                    thick += te
-                    flux += te * prov
-                end
-            end
+            thick, flux = maybe_static_reduce(ol_bcl_flux_term, (0.0, 0.0), Val(N),
+                                              unroll_on(meanH), e, kmin, kmax,
+                                              dts, meanH, uBclCur, iterTend)
             forcing = 1.0 * (flux / thick) * invDt
         end
         btrForcing[e] = forcing
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                uBclNext[k, e] = uBclCur[k, e] + halfDt * (iterTend[k, e] - forcing)
-            end
-        end
+        maybe_static_foreach(ol_bcl_apply!, Val(N), unroll_on(uBclNext), e, kmin, kmax, halfDt,
+                             forcing, uBclNext,
+                             uBclCur, iterTend)
     end
+end
+
+@inline function ol_bcl_flux_term(k, acc, e, kmin, kmax, dts, meanH, uBclCur, iterTend)
+    thick, flux = acc
+    # branch-free (select) form: same sums, but no chain of branch-merged
+    # values for Enzyme to recompute in the reverse pass (an `if` chain made the
+    # adjoint's compile time grow about 2x per level)
+    @inbounds begin
+        on = k >= kmin && k <= kmax
+        te = meanH[k, e]
+        prov = uBclCur[k, e] + dts * iterTend[k, e]
+        thick1 = thick + te
+        flux1 = flux + te * prov
+    end
+    return (ifelse(on, thick1, thick), ifelse(on, flux1, flux))
+end
+
+@inline function ol_bcl_apply!(k, e, kmin, kmax, halfDt, forcing, uBclNext, uBclCur, iterTend)
+    @inbounds if k >= kmin && k <= kmax
+        uBclNext[k, e] = uBclCur[k, e] + halfDt * (iterTend[k, e] - forcing)
+    end
+    return nothing
 end
 
 # column sum of the flux thickness (computeBtrBaroclinicPseudoThicknessEdge)
 @kernel function ol_column_sum_edge!(out, fluxH, minLEB, maxLET,
                                      ::Val{N}) where {N}
     e = @index(Global, Linear)
-    @inbounds begin
-        kmin = minLEB[e]; kmax = maxLET[e]
-        s = 0.0
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                s += fluxH[k, e]
-            end
-        end
-        out[e] = s
+    @inbounds out[e] = maybe_static_reduce(ol_sum_term, 0.0, Val(N), unroll_on(fluxH), e,
+                                           minLEB[e], maxLET[e], fluxH)
+end
+
+@inline function ol_sum_term(k, s, i, kmin, kmax, x)
+    @inbounds if k >= kmin && k <= kmax
+        s += x[k, i]
     end
+    return s
 end
 
 @inline ol_blend(G, old, new) = (1.0 - G) * old + G * new
@@ -438,13 +451,8 @@ end
         else
             btrDt = dt[1] / NSub
             c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
-            cor = 0.0
-            for j in 1:ME
-                if j <= nEdgesOnEdge[e]
-                    je = edgesOnEdge[e, j]
-                    cor += weightsOnEdge[e, j] * uCor[je] * fEdge[je]
-                end
-            end
+            cor = static_reduce(ol_btr_cor_term, 0.0, Val(ME), e, nEdgesOnEdge[e], edgesOnEdge,
+                                weightsOnEdge, uCor, fEdge)
             msv = 0.5 * (dmsv[c0] + dmsv[c1])
             if G == 0
                 grad = (pA[c1] - pA[c0]) / dcEdge[e]
@@ -458,6 +466,14 @@ end
     end
 end
 
+@inline function ol_btr_cor_term(j, cor, e, n, edgesOnEdge, weightsOnEdge, uCor, fEdge)
+    @inbounds if j <= n
+        je = edgesOnEdge[e, j]
+        cor += weightsOnEdge[e, j] * uCor[je] * fEdge[je]
+    end
+    return cor
+end
+
 # btrPressurePredictor (Pred = true) / btrPressureCorrector (Pred = false)
 @kernel function ol_btr_pressure!(pOut, pCur, pPre, pRef, uCur,
                                   uNew, bclThick, nEdgesOnCell,
@@ -468,31 +484,37 @@ end
     c = @index(Global, Linear)
     @inbounds begin
         btrDt = dt[1] / NSub
-        div = 0.0
-        for j in 1:ME
-            if j <= nEdgesOnCell[c]
-                e = edgesOnCell[j, c]
-                if maxLET[e] >= minLEB[e]
-                    c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
-                    u = ol_blend(GU, uCur[e], uNew[e])
-                    if Pred
-                        d0 = pCur[c0] - pRef[c0]
-                        d1 = pCur[c1] - pRef[c1]
-                    else
-                        d0 = ol_blend(GP, pCur[c0], pPre[c0]) - pRef[c0]
-                        d1 = ol_blend(GP, pCur[c1], pPre[c1]) - pRef[c1]
-                    end
-                    pe = OL_RHOG * bclThick[e] + 0.5 * (d0 + d1)
-                    div += edgeSignOnCell[j, c] * dvEdge[e] * (pe * u)
-                end
-            end
-        end
+        div = static_reduce(ol_btr_div_term, 0.0, Val(ME), c, nEdgesOnCell[c], edgesOnCell,
+                            edgeSignOnCell, dvEdge, cellsOnEdge, minLEB, maxLET, pCur, pPre,
+                            pRef, uCur, uNew, bclThick, Val(GU), Val(GP), Val(Pred))
         if Pred
             pOut[c] = pCur[c] + btrDt * (div / areaCell[c] + OL_RHOG * 0.0)
         else
             pOut[c] = pCur[c] + btrDt * div / areaCell[c]
         end
     end
+end
+
+@inline function ol_btr_div_term(j, div, c, n, edgesOnCell, edgeSignOnCell, dvEdge,
+                                 cellsOnEdge, minLEB, maxLET, pCur, pPre, pRef, uCur, uNew,
+                                 bclThick, ::Val{GU}, ::Val{GP}, ::Val{Pred}) where {GU, GP, Pred}
+    @inbounds if j <= n
+        e = edgesOnCell[j, c]
+        if maxLET[e] >= minLEB[e]
+            c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
+            u = ol_blend(GU, uCur[e], uNew[e])
+            if Pred
+                d0 = pCur[c0] - pRef[c0]
+                d1 = pCur[c1] - pRef[c1]
+            else
+                d0 = ol_blend(GP, pCur[c0], pPre[c0]) - pRef[c0]
+                d1 = ol_blend(GP, pCur[c1], pPre[c1]) - pRef[c1]
+            end
+            pe = OL_RHOG * bclThick[e] + 0.5 * (d0 + d1)
+            div += edgeSignOnCell[j, c] * dvEdge[e] * (pe * u)
+        end
+    end
+    return div
 end
 
 # btrCorrectorAccumulate
@@ -524,7 +546,8 @@ end
     end
 end
 
-# SplitExplicitRK2Stepper::computeTransportVelocity
+# SplitExplicitRK2Stepper::computeTransportVelocity (one thread per edge: the
+# column sums, then the update)
 @kernel function ol_transport_velocity!(u, transAdd, uBtr, uBcl, btrFlux,
                                         h, cellsOnEdge, minLEB,
                                         maxLET, ::Val{N}) where {N}
@@ -534,38 +557,42 @@ end
         corr = 0.0
         if kmax >= kmin
             c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
-            thick = 0.0
-            trans = 0.0
-            for k in 1:N
-                if k >= kmin && k <= kmax
-                    tv = uBtr[e] + uBcl[k, e]
-                    te = 0.5 * (h[k, c0] + h[k, c1])
-                    thick += te
-                    trans += te * tv
-                end
-            end
+            thick, trans = maybe_static_reduce(ol_trans_term, (0.0, 0.0), Val(N), unroll_on(uBcl),
+                                               e, kmin, kmax, c0,
+                                               c1, uBtr, uBcl, h)
             corr = (btrFlux[e] / OL_RHOG - trans) / thick
         end
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                u[k, e] = uBtr[e] + uBcl[k, e]
-                transAdd[k, e] = corr
-            end
-        end
+        maybe_static_foreach(ol_trans_apply!, Val(N), unroll_on(u), e, kmin, kmax, corr, u,
+                             transAdd, uBtr, uBcl)
     end
+end
+
+@inline function ol_trans_term(k, acc, e, kmin, kmax, c0, c1, uBtr, uBcl, h)
+    thick, trans = acc
+    @inbounds begin                       # select form (see ol_bcl_flux_term)
+        on = k >= kmin && k <= kmax
+        tv = uBtr[e] + uBcl[k, e]
+        te = 0.5 * (h[k, c0] + h[k, c1])
+        thick1 = thick + te
+        trans1 = trans + te * tv
+    end
+    return (ifelse(on, thick1, thick), ifelse(on, trans1, trans))
+end
+
+@inline function ol_trans_apply!(k, e, kmin, kmax, corr, u, transAdd, uBtr, uBcl)
+    @inbounds if k >= kmin && k <= kmax
+        u[k, e] = uBtr[e] + uBcl[k, e]
+        transAdd[k, e] = corr
+    end
+    return nothing
 end
 
 # SplitExplicitRK2Stepper::reconstructNormalVelocity
 @kernel function ol_reconstruct!(u, uBclNext, uBclCur, uBtr,
                                  minLEB, maxLET, ::Val{N}) where {N}
-    e = @index(Global, Linear)
-    @inbounds begin
-        kmin = minLEB[e]; kmax = maxLET[e]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                u[k, e] = 2.0 * uBclNext[k, e] - uBclCur[k, e] + uBtr[e]
-            end
-        end
+    k, e = @index(Global, NTuple)
+    @inbounds if k >= minLEB[e] && k <= maxLET[e]
+        u[k, e] = 2.0 * uBclNext[k, e] - uBclCur[k, e] + uBtr[e]
     end
 end
 
@@ -573,15 +600,12 @@ end
 # [MinLayerEdgeTop, MaxLayerEdgeBot]; NormalBclVelNext = NormalBclVelCur
 @kernel function ol_bcl_init!(uBclCur, uBclNext, u, uBtr, minLET,
                               maxLEB, ::Val{N}) where {N}
-    e = @index(Global, Linear)
+    k, e = @index(Global, NTuple)
     @inbounds begin
-        ktop = minLET[e]; kbot = maxLEB[e]
-        for k in 1:N
-            if k >= ktop && k <= kbot
-                uBclCur[k, e] = u[k, e] - uBtr[e]
-            end
-            uBclNext[k, e] = uBclCur[k, e]
+        if k >= minLET[e] && k <= maxLEB[e]
+            uBclCur[k, e] = u[k, e] - uBtr[e]
         end
+        uBclNext[k, e] = uBclCur[k, e]
     end
 end
 
@@ -594,19 +618,24 @@ end
         v = 0.0
         if kmax >= kmin
             c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
-            thick = 0.0
-            flux = 0.0
-            for k in 1:N
-                if k >= kmin && k <= kmax
-                    te = 0.5 * (h[k, c0] + h[k, c1])
-                    thick += te
-                    flux += te * u[k, e]
-                end
-            end
+            thick, flux = maybe_static_reduce(ol_split_term, (0.0, 0.0), Val(N), unroll_on(u), e,
+                                              kmin, kmax, c0,
+                                              c1, u, h)
             v = (flux / thick) * 1.0
         end
         uBtr[e] = v
     end
+end
+
+@inline function ol_split_term(k, acc, e, kmin, kmax, c0, c1, u, h)
+    thick, flux = acc
+    @inbounds begin                       # select form (see ol_bcl_flux_term)
+        on = k >= kmin && k <= kmax
+        te = 0.5 * (h[k, c0] + h[k, c1])
+        thick1 = thick + te
+        flux1 = flux + te * u[k, e]
+    end
+    return (ifelse(on, thick1, thick), ifelse(on, flux1, flux))
 end
 
 # SplitExplicitInit::initializeBarotropicPressure
@@ -630,54 +659,86 @@ end
 # active layers
 @kernel function ol_transport_aux!(transVel, u, add, minLEB,
                                    maxLET, ::Val{N}, ::Val{Add}) where {N, Add}
-    e = @index(Global, Linear)
+    k, e = @index(Global, NTuple)
     @inbounds begin
-        kmin = minLEB[e]; kmax = maxLET[e]
-        for k in 1:N
-            transVel[k, e] = u[k, e]
-            if Add && k >= kmin && k <= kmax
-                transVel[k, e] += add[k, e]
-            end
+        transVel[k, e] = u[k, e]
+        if Add && k >= minLEB[e] && k <= maxLET[e]
+            transVel[k, e] += add[k, e]
         end
     end
 end
 
 # VertAdv::computeVerticalPseudoVelocityImpl (the Total... velocity, which is
 # the one every Omega tendency uses): divergence of the layer flux, then the
-# bottom-up prefix sum of div + ALE term (target - h)/Dt.
-@kernel function ol_vert_pseudo_velocity!(wTot, vel, fluxH, h,
-                                          target, nEdgesOnCell,
-                                          edgesOnCell, edgeSignOnCell,
-                                          dvEdge, areaCell, maxLET,
-                                          minLC, maxLC, dt,
-                                          ::Val{P}, ::Val{N}, ::Val{ME}) where {P, N, ME}
-    c = @index(Global, Linear)
-    @inbounds begin
+# bottom-up prefix sum of div + ALE term (target - h)/Dt. Two kernels: the
+# per-(interface, cell) term divHU + ale (stored in wTot), then the per-cell sum
+# (acc -= term, bottom-up, as before).
+@kernel function ol_vert_pseudo_velocity_term!(wTot, vel, fluxH, h,
+                                               target, nEdgesOnCell,
+                                               edgesOnCell, edgeSignOnCell,
+                                               dvEdge, areaCell, maxLET,
+                                               minLC, maxLC, dt,
+                                               ::Val{P}, ::Val{N}, ::Val{ME}) where {P, N, ME}
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] + 1 && k <= maxLC[c]
         invA = 1.0 / areaCell[c]
-        kmin = minLC[c]; kmax = maxLC[c]
         projDt = P * dt[1]
-        wTot[kmin, c] = 0.0
-        wTot[kmax + 1, c] = 0.0
-        acc = 0.0
-        for kk in 1:N
-            k = N + 1 - kk                       # KMax, ..., KMin+1
-            if k >= kmin + 1 && k <= kmax
-                divHU = 0.0
-                for j in 1:ME
-                    if j <= nEdgesOnCell[c]
-                        e = edgesOnCell[j, c]
-                        if k <= maxLET[e]
-                            divHU -= dvEdge[e] * edgeSignOnCell[j, c] * fluxH[k, e] *
-                                     vel[k, e] * invA
-                        end
-                    end
-                end
-                ale = (target[k, c] - h[k, c]) / projDt
-                acc -= divHU + ale
-                wTot[k, c] = acc
-            end
+        divHU = static_reduce(ol_vdiv_term, 0.0, Val(ME), c, k, nEdgesOnCell[c], edgesOnCell,
+                              edgeSignOnCell, dvEdge, maxLET, fluxH, vel, invA)
+        ale = (target[k, c] - h[k, c]) / projDt
+        wTot[k, c] = divHU + ale
+    end
+end
+
+@inline function ol_vdiv_term(j, divHU, c, k, nE, edgesOnCell, edgeSignOnCell, dvEdge, maxLET,
+                              fluxH, vel, invA)
+    @inbounds if j <= nE
+        e = edgesOnCell[j, c]
+        if k <= maxLET[e]
+            divHU -= dvEdge[e] * edgeSignOnCell[j, c] * fluxH[k, e] * vel[k, e] * invA
         end
     end
+    return divHU
+end
+
+@kernel function ol_vert_pseudo_velocity_scan!(wTot, minLC, maxLC, ::Val{N}) where {N}
+    c = @index(Global, Linear)
+    @inbounds begin
+        kmin = minLC[c]; kmax = maxLC[c]
+        maybe_static_reduce(ol_vscan_step, 0.0, Val(N), unroll_on(wTot), c, kmin, kmax, wTot,
+                            Val(N))
+        wTot[kmin, c] = 0.0
+        wTot[kmax + 1, c] = 0.0
+    end
+end
+
+@inline function ol_vscan_step(kk, acc, c, kmin, kmax, wTot, ::Val{N}) where {N}
+    k = N + 1 - kk                       # KMax, ..., KMin+1
+    @inbounds if k >= kmin + 1 && k <= kmax
+        acc -= wTot[k, c]
+        wTot[k, c] = acc
+    end
+    return acc
+end
+
+"""
+    ol_vert_pseudo_velocity!(backend, wTot, vel, fluxH, h, target, nEdgesOnCell,
+                             edgesOnCell, edgeSignOnCell, dvEdge, areaCell, maxLET,
+                             minLC, maxLC, dt, Val(P), Val(N), Val(ME))
+
+VertAdv::computeVerticalPseudoVelocityImpl: both kernels of the vertical
+pseudo-velocity (`P` the projection factor of the ALE term).
+"""
+function ol_vert_pseudo_velocity!(backend, wTot, vel, fluxH, h, target, nEdgesOnCell,
+                                  edgesOnCell, edgeSignOnCell, dvEdge, areaCell, maxLET, minLC,
+                                  maxLC, dt, proj::Val, ::Val{N}, vme::Val) where {N}
+    nC = length(areaCell)
+    ol_vert_pseudo_velocity_term!(backend, column_wg(N))(
+        wTot, vel, fluxH, h, target, nEdgesOnCell, edgesOnCell, edgeSignOnCell, dvEdge,
+        areaCell, maxLET, minLC, maxLC, dt, proj, Val(N), vme, ndrange=(N, nC))
+    ol_vert_pseudo_velocity_scan!(backend, DEFAULT_NTHREADS)(wTot, minLC, maxLC, Val(N),
+                                                             ndrange=nC)
+    return wTot
 end
 
 # Tendencies::computePseudoThicknessTendenciesOnly: zero, flux divergence,
@@ -688,57 +749,55 @@ end
                                         areaCell, minLEB, maxLET,
                                         minLC, maxLC, ::Val{N}, ::Val{ME},
                                         ::Val{FluxDiv}, ::Val{VAdv}) where {N, ME, FluxDiv, VAdv}
-    c = @index(Global, Linear)
-    @inbounds begin
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
         invA = 1.0 / areaCell[c]
-        kmin = minLC[c]; kmax = maxLC[c]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                t = 0.0
-                if FluxDiv
-                    divTmp = 0.0
-                    for j in 1:ME
-                        if j <= nEdgesOnCell[c]
-                            e = edgesOnCell[j, c]
-                            if k >= minLEB[e] && k <= maxLET[e]
-                                divTmp -= dvEdge[e] * edgeSignOnCell[j, c] * fluxH[k, e] *
-                                          vel[k, e] * invA
-                            end
-                        end
-                    end
-                    t -= divTmp
-                end
-                if VAdv
-                    t += wTr[k + 1, c] - wTr[k, c]
-                end
-                tend[k, c] = t
-            end
+        t = 0.0
+        if FluxDiv
+            divTmp = static_reduce(ol_hdiv_term, 0.0, Val(ME), c, k, nEdgesOnCell[c],
+                                   edgesOnCell, edgeSignOnCell, dvEdge, minLEB, maxLET, fluxH,
+                                   vel, invA)
+            t -= divTmp
+        end
+        if VAdv
+            t += wTr[k + 1, c] - wTr[k, c]
+        end
+        tend[k, c] = t
+    end
+end
+
+@inline function ol_hdiv_term(j, divTmp, c, k, nE, edgesOnCell, edgeSignOnCell, dvEdge, minLEB,
+                              maxLET, fluxH, vel, invA)
+    @inbounds if j <= nE
+        e = edgesOnCell[j, c]
+        if k >= minLEB[e] && k <= maxLET[e]
+            divTmp -= dvEdge[e] * edgeSignOnCell[j, c] * fluxH[k, e] * vel[k, e] * invA
+        end
+    end
+    return divTmp
+end
+
+# VertAdv::computeVelocityVAdvTend: WDuDzEdge at the top (`top`) and bottom
+# (`bot`) interface of layer k, each computed by the formula of the former
+# sweep (top = 0 at KMin, bot = 0 at KMax)
+@kernel function ol_velocity_vadv!(tend, u, fluxH, wMom,
+                                   cellsOnEdge, minLEB, maxLET,
+                                   ::Val{N}) where {N}
+    k, e = @index(Global, NTuple)
+    @inbounds begin
+        kmin = minLEB[e]; kmax = maxLET[e]
+        if k >= kmin && k <= kmax
+            c1 = cellsOnEdge[1, e]; c2 = cellsOnEdge[2, e]
+            top = k > kmin ? ol_wdudz(k - 1, e, c1, c2, u, fluxH, wMom) : 0.0
+            bot = k + 1 <= kmax ? ol_wdudz(k, e, c1, c2, u, fluxH, wMom) : 0.0
+            tend[k, e] -= 1.0 * 0.5 * (top + bot)
         end
     end
 end
 
-# VertAdv::computeVelocityVAdvTend
-@kernel function ol_velocity_vadv!(tend, u, fluxH, wMom,
-                                   cellsOnEdge, minLEB, maxLET,
-                                   ::Val{N}) where {N}
-    e = @index(Global, Linear)
-    @inbounds begin
-        c1 = cellsOnEdge[1, e]; c2 = cellsOnEdge[2, e]
-        kmin = minLEB[e]; kmax = maxLET[e]
-        top = 0.0                                  # WDuDzEdge(KMin)
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                bot = 0.0                          # WDuDzEdge(KMax + 1)
-                if k + 1 <= kmax
-                    wavg = 0.5 * (wMom[k + 1, c1] + wMom[k + 1, c2])
-                    bot = wavg * (u[k, e] - u[k + 1, e]) /
-                          (0.5 * (fluxH[k, e] + fluxH[k + 1, e]))
-                end
-                tend[k, e] -= 1.0 * 0.5 * (top + bot)
-                top = bot
-            end
-        end
-    end
+@inline function ol_wdudz(k, e, c1, c2, u, fluxH, wMom)
+    @inbounds wavg = 0.5 * (wMom[k + 1, c1] + wMom[k + 1, c2])
+    @inbounds return wavg * (u[k, e] - u[k + 1, e]) / (0.5 * (fluxH[k, e] + fluxH[k + 1, e]))
 end
 
 # SfcStressForcingOnEdge
@@ -760,26 +819,25 @@ end
                                     edgeSignOnCell, dvEdge, areaCell,
                                     minLEB, maxLET, minLC,
                                     maxLC, dt, ::Val{N}, ::Val{ME}) where {N, ME}
-    c = @index(Global, Linear)
-    @inbounds begin
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
         dtInvA = dt[1] / areaCell[c]
-        kmin = minLC[c]; kmax = maxLC[c]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                tmp = 0.0
-                for j in 1:ME
-                    if j <= nEdgesOnCell[c]
-                        e = edgesOnCell[j, c]
-                        if k >= minLEB[e] && k <= maxLET[e]
-                            factor = dtInvA * dvEdge[e] * edgeSignOnCell[j, c]
-                            tmp += factor * fluxH[k, e] * vel[k, e]
-                        end
-                    end
-                end
-                provH[k, c] = h[k, c] + tmp
-            end
+        tmp = static_reduce(ol_provh_term, 0.0, Val(ME), c, k, nEdgesOnCell[c], edgesOnCell,
+                            edgeSignOnCell, dvEdge, minLEB, maxLET, fluxH, vel, dtInvA)
+        provH[k, c] = h[k, c] + tmp
+    end
+end
+
+@inline function ol_provh_term(j, tmp, c, k, nE, edgesOnCell, edgeSignOnCell, dvEdge, minLEB,
+                               maxLET, fluxH, vel, dtInvA)
+    @inbounds if j <= nE
+        e = edgesOnCell[j, c]
+        if k >= minLEB[e] && k <= maxLET[e]
+            factor = dtInvA * dvEdge[e] * edgeSignOnCell[j, c]
+            tmp += factor * fluxH[k, e] * vel[k, e]
         end
     end
+    return tmp
 end
 
 # thickness flux on edges for the (Milestone 2) horizontal tracer advection:
@@ -793,15 +851,15 @@ end
 @kernel function ol_prov_tracers!(prov, tr, h, tend, provH,
                                   dt, minLC, maxLC,
                                   ::Val{NT}, ::Val{N}) where {NT, N}
-    c = @index(Global, Linear)
-    @inbounds begin
-        kmin = minLC[c]; kmax = maxLC[c]
-        for k in 1:N, l in 1:NT
-            if k >= kmin && k <= kmax
-                prov[l, k, c] = (tr[l, k, c] * h[k, c] + dt[1] * tend[l, k, c]) / provH[k, c]
-            end
-        end
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
+        static_foreach(ol_prov_tracer!, Val(NT), k, c, prov, tr, h, tend, provH, dt)
     end
+end
+
+@inline function ol_prov_tracer!(l, k, c, prov, tr, h, tend, provH, dt)
+    @inbounds prov[l, k, c] = (tr[l, k, c] * h[k, c] + dt[1] * tend[l, k, c]) / provH[k, c]
+    return nothing
 end
 
 # SurfaceTracerRestoringOnCell
@@ -819,14 +877,10 @@ end
 # TimeStepper::updateThicknessByTend
 @kernel function ol_update_thickness!(hOut, hIn, tend, dt,
                                       minLC, maxLC, ::Val{F}, ::Val{N}) where {F, N}
-    c = @index(Global, Linear)
-    @inbounds begin
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
         coeff = F * dt[1]
-        for k in 1:N
-            if k >= minLC[c] && k <= maxLC[c]
-                hOut[k, c] = hIn[k, c] + coeff * tend[k, c]
-            end
-        end
+        hOut[k, c] = hIn[k, c] + coeff * tend[k, c]
     end
 end
 
@@ -835,32 +889,39 @@ end
 @kernel function ol_update_tracers!(trOut, trIn, hCur, hNew, tend,
                                     hTend, dt, minLC, maxLC,
                                     ::Val{Final}, ::Val{NT}, ::Val{N}) where {Final, NT, N}
-    c = @index(Global, Linear)
-    @inbounds begin
-        dts = dt[1]
-        for k in 1:N, l in 1:NT
-            if k >= minLC[c] && k <= maxLC[c]
-                if Final
-                    trOut[l, k, c] = (trIn[l, k, c] * hCur[k, c] + dts * tend[l, k, c]) /
-                                     hNew[k, c]
-                else
-                    curH = hCur[k, c]
-                    endH = curH + dts * hTend[k, c]
-                    endTr = (trIn[l, k, c] * curH + dts * tend[l, k, c]) / endH
-                    trOut[l, k, c] = 0.5 * (trIn[l, k, c] + endTr)
-                end
-            end
-        end
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
+        static_foreach(ol_update_tracer!, Val(NT), k, c, trOut, trIn, hCur, hNew, tend, hTend,
+                       dt, Val(Final))
     end
 end
 
-@kernel function ol_zero_tracer_tend!(tend, minLC, maxLC, ::Val{NT}, ::Val{N}) where {NT, N}
-    c = @index(Global, Linear)
-    @inbounds for k in 1:N, l in 1:NT
-        if k >= minLC[c] && k <= maxLC[c]
-            tend[l, k, c] = 0.0
+@inline function ol_update_tracer!(l, k, c, trOut, trIn, hCur, hNew, tend, hTend, dt,
+                                   ::Val{Final}) where {Final}
+    @inbounds begin
+        dts = dt[1]
+        if Final
+            trOut[l, k, c] = (trIn[l, k, c] * hCur[k, c] + dts * tend[l, k, c]) / hNew[k, c]
+        else
+            curH = hCur[k, c]
+            endH = curH + dts * hTend[k, c]
+            endTr = (trIn[l, k, c] * curH + dts * tend[l, k, c]) / endH
+            trOut[l, k, c] = 0.5 * (trIn[l, k, c] + endTr)
         end
     end
+    return nothing
+end
+
+@kernel function ol_zero_tracer_tend!(tend, minLC, maxLC, ::Val{NT}, ::Val{N}) where {NT, N}
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
+        static_foreach(ol_zero_tracer!, Val(NT), k, c, tend)
+    end
+end
+
+@inline function ol_zero_tracer!(l, k, c, tend)
+    @inbounds tend[l, k, c] = 0.0
+    return nothing
 end
 
 # ---------------------------------------------------------------------------
@@ -906,16 +967,20 @@ end
 function layered_edge_thickness!(L::OmegaLayered, h, Mesh; nthreads=DEFAULT_NTHREADS)
     a = L.a; VN, _, _ = _val_sizes(Mesh)
     E = Mesh.HorzMesh.Edges
-    ol_edge_thickness!(KA.get_backend(h), nthreads)(a.meanHEdge, a.fluxHEdge, h, E.cellsOnEdge,
-                                                    a.minLEB, a.maxLET, VN, ndrange=E.nEdges)
+    N = Mesh.VertMesh.nVertLevels
+    ol_edge_thickness!(KA.get_backend(h), column_wg(N))(a.meanHEdge, a.fluxHEdge, h,
+                                                        E.cellsOnEdge, a.minLEB, a.maxLET, VN,
+                                                        ndrange=(N, E.nEdges))
 end
 
 function layered_ke!(L::OmegaLayered, u, Mesh; nthreads=DEFAULT_NTHREADS)
     a = L.a; VN, VME, _ = _val_sizes(Mesh)
     C = Mesh.HorzMesh.PrimaryCells; E = Mesh.HorzMesh.Edges
-    ol_ke_cell!(KA.get_backend(u), nthreads)(a.keCell, u, C.nEdgesOnCell, C.edgesOnCell,
-                                             E.dvEdge, E.dcEdge, C.areaCell, a.minLC, a.maxLC,
-                                             a.minLEB, a.maxLET, VN, VME, ndrange=C.nCells)
+    N = Mesh.VertMesh.nVertLevels
+    ol_ke_cell!(KA.get_backend(u), column_wg(N))(a.keCell, u, C.nEdgesOnCell, C.edgesOnCell,
+                                                 E.dvEdge, E.dcEdge, C.areaCell, a.minLC,
+                                                 a.maxLC, a.minLEB, a.maxLET, VN, VME,
+                                                 ndrange=(N, C.nCells))
 end
 
 """
@@ -929,10 +994,9 @@ function layered_vert_velocity!(w, L::OmegaLayered, vel, h, dt, Mesh; proj::Val=
                                 nthreads=DEFAULT_NTHREADS)
     a = L.a; VN, VME, _ = _val_sizes(Mesh)
     C = Mesh.HorzMesh.PrimaryCells; E = Mesh.HorzMesh.Edges
-    ol_vert_pseudo_velocity!(KA.get_backend(w), nthreads)(
-        w, vel, a.fluxHEdge, h, a.target, C.nEdgesOnCell, C.edgesOnCell, C.edgeSignOnCell,
-        E.dvEdge, C.areaCell, a.maxLET, a.minLC, a.maxLC, dt, proj, VN, VME,
-        ndrange=C.nCells)
+    ol_vert_pseudo_velocity!(KA.get_backend(w), w, vel, a.fluxHEdge, h, a.target,
+                             C.nEdgesOnCell, C.edgesOnCell, C.edgeSignOnCell, E.dvEdge,
+                             C.areaCell, a.maxLET, a.minLC, a.maxLC, dt, proj, VN, VME)
 end
 
 """
@@ -981,8 +1045,10 @@ function layered_velocity_tendency!(L::OmegaLayered, Tend, Prog, Diag, Mesh, btr
         OmegaPGrad.pgrad_barotropic!(tend, btrPA, a.dmsv, E.cellsOnEdge, E.dcEdge, a.minLEB,
                                      a.maxLET; nthreads)
     layered_mixing_tendency!(L, tend, Mesh; viscDel2, nthreads)
-    o.velVAdv && ol_velocity_vadv!(backend, nthreads)(tend, u, a.fluxHEdge, a.wMom, E.cellsOnEdge,
-                                                      a.minLEB, a.maxLET, VN, ndrange=E.nEdges)
+    N = Mesh.VertMesh.nVertLevels
+    o.velVAdv && ol_velocity_vadv!(backend, column_wg(N))(tend, u, a.fluxHEdge, a.wMom,
+                                                          E.cellsOnEdge, a.minLEB, a.maxLET, VN,
+                                                          ndrange=(N, E.nEdges))
     o.sfcStress && ol_sfc_stress!(backend, nthreads)(tend, a.normalStress, a.meanHEdge, a.minLEB,
                                                      a.maxLET, ndrange=E.nEdges)
     o.drag === :explicit && OmegaVertMix.explicit_bottom_drag!(tend, u, a.keCell, a.meanHEdge,
@@ -1036,13 +1102,14 @@ function layered_transport_aux!(L::OmegaLayered, u, h, Diag, Mesh, dt; add::Val=
     VN, VME, _ = _val_sizes(Mesh)
     C = Mesh.HorzMesh.PrimaryCells; E = Mesh.HorzMesh.Edges
     backend = KA.get_backend(h)
-    ol_transport_aux!(backend, nthreads)(a.transVel, u, a.transAdd, a.minLEB, a.maxLET, VN,
-                                         add, ndrange=E.nEdges)
+    N = Mesh.VertMesh.nVertLevels
+    ol_transport_aux!(backend, column_wg(N))(a.transVel, u, a.transAdd, a.minLEB, a.maxLET, VN,
+                                             add, ndrange=(N, E.nEdges))
     layered_add_eddy_velocity!(L, Mesh; nthreads)      # submesoscale eddies (Milestone 4)
-    ol_prov_thickness!(backend, nthreads)(a.provH, h, a.fluxHEdge, a.transVel, C.nEdgesOnCell,
-                                          C.edgesOnCell, C.edgeSignOnCell, E.dvEdge, C.areaCell,
-                                          a.minLEB, a.maxLET, a.minLC, a.maxLC, dt, VN, VME,
-                                          ndrange=C.nCells)
+    ol_prov_thickness!(backend, column_wg(N))(a.provH, h, a.fluxHEdge, a.transVel,
+                                              C.nEdgesOnCell, C.edgesOnCell, C.edgeSignOnCell,
+                                              E.dvEdge, C.areaCell, a.minLEB, a.maxLET, a.minLC,
+                                              a.maxLC, dt, VN, VME, ndrange=(N, C.nCells))
     (o.thickVAdv || o.trVAdv) && layered_vert_velocity!(a.wTr, L, a.transVel, h, dt, Mesh;
                                                         proj, nthreads)
     Diag === nothing ||
@@ -1055,10 +1122,11 @@ function layered_thickness_tendency!(L::OmegaLayered, Tend, Prog, Mesh; nthreads
     o = layered_options(L); a = L.a
     VN, VME, _ = _val_sizes(Mesh)
     C = Mesh.HorzMesh.PrimaryCells; E = Mesh.HorzMesh.Edges
-    ol_thickness_tendency!(KA.get_backend(a.wTr), nthreads)(
+    N = Mesh.VertMesh.nVertLevels
+    ol_thickness_tendency!(KA.get_backend(a.wTr), column_wg(N))(
         Tend.tendLayerThickness, a.fluxHEdge, a.transVel, a.wTr, C.nEdgesOnCell, C.edgesOnCell,
         C.edgeSignOnCell, E.dvEdge, C.areaCell, a.minLEB, a.maxLET, a.minLC, a.maxLC, VN, VME,
-        Val(o.thickFlux), Val(o.thickVAdv), ndrange=C.nCells)
+        Val(o.thickFlux), Val(o.thickVAdv), ndrange=(N, C.nCells))
     layered_sfc_thickness!(L, Tend, Mesh; nthreads)
 end
 
@@ -1084,27 +1152,29 @@ function layered_tracer_tendency!(L::OmegaLayered, Tend, Prog, Diag, Mesh, dt;
     backend = KA.get_backend(tend)
     S = Tend.tracerScratch
     tr = Prog.tracers[end]; h = Prog.layerThickness[end]
-    ol_zero_tracer_tend!(backend, nthreads)(tend, a.minLC, a.maxLC, VNT, VN, ndrange=nC)
+    N = Mesh.VertMesh.nVertLevels
+    ol_zero_tracer_tend!(backend, column_wg(N))(tend, a.minLC, a.maxLC, VNT, VN, ndrange=(N, nC))
     # (omega_layered_hadv.jl: TracerHorzAdvOnCell on the active layers)
     layered_tracer_hadv!(L, Tend, tr, h, Diag, Mesh, dt; nthreads)
     if o.trVAdv
         O = o.trVAdvOrder
         c3 = Mesh.Transport.vertCoef3rd
         if o.trVAdvFCT
-            ol_prov_tracers!(backend, nthreads)(S.provTracers, tr, h, tend, a.provH, dt, a.minLC,
-                                                a.maxLC, VNT, VN, ndrange=nC)
+            ol_prov_tracers!(backend, column_wg(N))(S.provTracers, tr, h, tend, a.provH, dt,
+                                                    a.minLC, a.maxLC, VNT, VN, ndrange=(N, nC))
             # (omega_layered_vert.jl: the Milestone 2 kernels on each column's layers)
-            olv_vert_flux!(backend, nthreads)(S.vertFlux, S.vertLoFlux, S.provTracers, a.provH,
-                                              a.wTr, c3, a.minLC, a.maxLC, VNT, VN, Val(O),
-                                              Val(true), ndrange=nC)
+            olv_vert_flux!(backend, column_wg(N + 1))(S.vertFlux, S.vertLoFlux, S.provTracers,
+                                                      a.provH, a.wTr, c3, a.minLC, a.maxLC, VNT,
+                                                      VN, Val(O), Val(true), ndrange=(N + 1, nC))
             olv_vert_fct_tend!(backend, nthreads)(tend, S.flxIn, S.flxOut, S.work, S.provTracers,
                                                   a.provH, a.wTr, S.vertFlux, S.vertLoFlux, dt,
                                                   a.minLC, a.maxLC, VNT, VN, ndrange=nC)
         else
-            olv_vert_flux!(backend, nthreads)(S.vertFlux, S.vertLoFlux, tr, h, a.wTr, c3, a.minLC,
-                                              a.maxLC, VNT, VN, Val(O), Val(false), ndrange=nC)
-            olv_vert_std_tend!(backend, nthreads)(tend, S.vertFlux, a.minLC, a.maxLC, VNT, VN,
-                                                  ndrange=nC)
+            olv_vert_flux!(backend, column_wg(N + 1))(S.vertFlux, S.vertLoFlux, tr, h, a.wTr, c3,
+                                                      a.minLC, a.maxLC, VNT, VN, Val(O),
+                                                      Val(false), ndrange=(N + 1, nC))
+            olv_vert_std_tend!(backend, column_wg(N))(tend, S.vertFlux, a.minLC, a.maxLC, VNT,
+                                                      VN, ndrange=(N, nC))
         end
     end
     if o.restore
@@ -1231,8 +1301,10 @@ function layered_step!(L::OmegaLayered, dt, Prog::PrognosticVars, Diag, Tend, Me
     trCur = Prog.tracers[end-1]; trNext = Prog.tracers[end]
     uBtrCur = Prog.normalBarotropicVelocity[end-1]; uBtrNext = Prog.normalBarotropicVelocity[end]
     _copy!(a.btrPACur, a.btrPANext, nthreads)      # State->updateTimeLevels of the last step
-    ol_bcl_init!(backend, nthreads)(a.uBclCur, a.uBclNext, uCur, uBtrCur, a.minLET, a.maxLEB, VN,
-                                    ndrange=nE)
+    N = Mesh.VertMesh.nVertLevels
+    WG = column_wg(N)
+    ol_bcl_init!(backend, WG)(a.uBclCur, a.uBclNext, uCur, uBtrCur, a.minLET, a.maxLEB, VN,
+                              ndrange=(N, nE))
     stageTime = simTime === nothing ? nothing : similar(simTime)
 
     for iter in 1:NIter
@@ -1244,10 +1316,9 @@ function layered_step!(L::OmegaLayered, dt, Prog::PrognosticVars, Diag, Tend, Me
                                    nthreads=nthreads)
         for _ in 1:NCor
             if o.pv
-                ol_coriolis!(backend, nthreads)(a.iterTend, Tend.tendNormalVelocity, a.uBclNext,
-                                                E.fᵉ, E.nEdgesOnEdge, E.edgesOnEdge,
-                                                E.weightsOnEdge, a.minLEB, a.maxLET, VN, VMEE,
-                                                ndrange=nE)
+                ol_coriolis!(backend, WG)(a.iterTend, Tend.tendNormalVelocity, a.uBclNext,
+                                          E.fᵉ, E.nEdgesOnEdge, E.edgesOnEdge, E.weightsOnEdge,
+                                          a.minLEB, a.maxLET, VN, VMEE, ndrange=(N, nE))
             else
                 _copy!(a.iterTend, Tend.tendNormalVelocity, nthreads)
             end
@@ -1305,17 +1376,17 @@ function layered_step!(L::OmegaLayered, dt, Prog::PrognosticVars, Diag, Tend, Me
         layered_thickness_tracer_aux!(L, Prog, Diag, Mesh, dt; nthreads)
         layered_thickness_tendency!(L, Tend, Prog, Mesh; nthreads)
         layered_tracer_tendency!(L, Tend, Prog, Diag, Mesh, dt; nthreads)
-        ol_update_thickness!(backend, nthreads)(hNext, hCur, Tend.tendLayerThickness, dt, a.minLC,
-                                                a.maxLC, Val(final ? 1.0 : 0.5), VN, ndrange=nC)
+        ol_update_thickness!(backend, WG)(hNext, hCur, Tend.tendLayerThickness, dt, a.minLC,
+                                          a.maxLC, Val(final ? 1.0 : 0.5), VN, ndrange=(N, nC))
         if nT > 0
-            ol_update_tracers!(backend, nthreads)(trNext, trCur, hCur, hNext, Tend.tendTracers,
-                                                  Tend.tendLayerThickness, dt, a.minLC, a.maxLC,
-                                                  Val(final), Val(nT), VN, ndrange=nC)
+            ol_update_tracers!(backend, WG)(trNext, trCur, hCur, hNext, Tend.tendTracers,
+                                            Tend.tendLayerThickness, dt, a.minLC, a.maxLC,
+                                            Val(final), Val(nT), VN, ndrange=(N, nC))
         end
         # finalizeTimeStepIterationState
         if final
-            ol_reconstruct!(backend, nthreads)(uNext, a.uBclNext, a.uBclCur, uBtrNext, a.minLEB,
-                                               a.maxLET, VN, ndrange=nE)
+            ol_reconstruct!(backend, WG)(uNext, a.uBclNext, a.uBclCur, uBtrNext, a.minLEB,
+                                         a.maxLET, VN, ndrange=(N, nE))
         end
         OmegaVertCoord.compute_total_pseudo_thickness!(a.totH, hNext, a.minLC, a.maxLC; nthreads)
         ol_btr_pressure_reset!(backend, nthreads)(a.btrPANext, a.totH, a.botDepth, ndrange=nC)

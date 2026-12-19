@@ -42,6 +42,7 @@ module OmegaPGrad
 using KernelAbstractions
 const KA = KernelAbstractions
 using ..OmegaConstants
+import ..static_reduce, ..static_foreach, ..maybe_static_reduce, ..unroll_on, ..column_wg
 
 export pgrad_centered!, pgrad_finite_volume!, pgrad_barotropic!, PGradFVWorkspace,
        recon_slopes!, fv_column_scan!, gauss_legendre, find_layer_for_press
@@ -57,33 +58,25 @@ const NTHREADS = 64
                                   cellsOnEdge, dcEdge,
                                   minLayerEdgeBot, maxLayerEdgeTop,
                                   ::Val{N}) where {N}
-    iEdge = @index(Global, Linear)
-    @inbounds begin
-        kmin = minLayerEdgeBot[iEdge]
-        kmax = maxLayerEdgeTop[iEdge]
-        if kmax >= kmin
-            c0 = cellsOnEdge[1, iEdge]
-            c1 = cellsOnEdge[2, iEdge]
-            InvDcEdge = 1.0 / dcEdge[iEdge]
-            GradGeoPot = (TidalPotential[c1] - TidalPotential[c0]) * InvDcEdge +
-                         (SelfAttractionLoading[c1] - SelfAttractionLoading[c0]) * InvDcEdge
-            for k in 1:N
-                if k >= kmin && k <= kmax
-                    M0k = PressureInterface[k, c0] * SpecVol[k, c0] + Gravity * GeomZInterface[k, c0]
-                    M1k = PressureInterface[k, c1] * SpecVol[k, c1] + Gravity * GeomZInterface[k, c1]
-                    GradMk = (M1k - M0k) * InvDcEdge
-                    M0kp1 = PressureInterface[k+1, c0] * SpecVol[k, c0] +
-                            Gravity * GeomZInterface[k+1, c0]
-                    M1kp1 = PressureInterface[k+1, c1] * SpecVol[k, c1] +
-                            Gravity * GeomZInterface[k+1, c1]
-                    GradMkp1 = (M1kp1 - M0kp1) * InvDcEdge
-                    GradM = 0.5 * (GradMk + GradMkp1)
-                    PGradAlpha = 0.5 * (PressureMid[k, c1] + PressureMid[k, c0]) *
-                                 (SpecVol[k, c1] - SpecVol[k, c0]) * InvDcEdge
-                    Tend[k, iEdge] += -GradM + PGradAlpha - GradGeoPot
-                end
-            end
-        end
+    k, iEdge = @index(Global, NTuple)
+    @inbounds if k >= minLayerEdgeBot[iEdge] && k <= maxLayerEdgeTop[iEdge]
+        c0 = cellsOnEdge[1, iEdge]
+        c1 = cellsOnEdge[2, iEdge]
+        InvDcEdge = 1.0 / dcEdge[iEdge]
+        GradGeoPot = (TidalPotential[c1] - TidalPotential[c0]) * InvDcEdge +
+                     (SelfAttractionLoading[c1] - SelfAttractionLoading[c0]) * InvDcEdge
+        M0k = PressureInterface[k, c0] * SpecVol[k, c0] + Gravity * GeomZInterface[k, c0]
+        M1k = PressureInterface[k, c1] * SpecVol[k, c1] + Gravity * GeomZInterface[k, c1]
+        GradMk = (M1k - M0k) * InvDcEdge
+        M0kp1 = PressureInterface[k+1, c0] * SpecVol[k, c0] +
+                Gravity * GeomZInterface[k+1, c0]
+        M1kp1 = PressureInterface[k+1, c1] * SpecVol[k, c1] +
+                Gravity * GeomZInterface[k+1, c1]
+        GradMkp1 = (M1kp1 - M0kp1) * InvDcEdge
+        GradM = 0.5 * (GradMk + GradMkp1)
+        PGradAlpha = 0.5 * (PressureMid[k, c1] + PressureMid[k, c0]) *
+                     (SpecVol[k, c1] - SpecVol[k, c0]) * InvDcEdge
+        Tend[k, iEdge] += -GradM + PGradAlpha - GradGeoPot
     end
 end
 
@@ -99,10 +92,10 @@ function pgrad_centered!(Tend, PressureMid, PressureInterface, GeomZInterface, S
                          minLayerEdgeBot, maxLayerEdgeTop; nthreads=NTHREADS)
     backend = KA.get_backend(Tend)
     N, nEdges = size(Tend)
-    centered_kernel!(backend, nthreads)(Tend, PressureMid, PressureInterface, GeomZInterface,
-                                        TidalPotential, SelfAttractionLoading, SpecVol,
-                                        cellsOnEdge, dcEdge, minLayerEdgeBot, maxLayerEdgeTop,
-                                        Val(N); ndrange=nEdges)
+    centered_kernel!(backend, column_wg(N))(Tend, PressureMid, PressureInterface, GeomZInterface,
+                                            TidalPotential, SelfAttractionLoading, SpecVol,
+                                            cellsOnEdge, dcEdge, minLayerEdgeBot, maxLayerEdgeTop,
+                                            Val(N); ndrange=(N, nEdges))
     return Tend
 end
 
@@ -145,17 +138,29 @@ Layer of column `iCell` whose interfaces bracket `press`, clamped to
 evaluated by a binary search with a static iteration count.
 """
 @inline function find_layer_for_press(PI, iCell, kmin, kmax, press, ::Val{N}) where {N}
-    lo = kmin
-    hi = kmax
     # invariant: answer in [lo, hi]; answer = largest K with K == kmin or PI[K] <= press
-    for _ in 1:(64 - leading_zeros(N))
-        mid = (lo + hi + 1) >> 1
-        go = (lo < hi) && (@inbounds PI[mid, iCell] <= press)
-        stay = (lo < hi) && !go
-        lo = go ? mid : lo
-        hi = stay ? mid - 1 : hi
-    end
+    lo, _ = static_reduce(layer_below_step, (kmin, kmax), Val(64 - leading_zeros(N)), PI,
+                          iCell, press)
     return lo
+end
+
+# One step of the binary searches (unrolled by static_reduce: no loop left for
+# Enzyme's reverse kernels to cache).
+@inline function layer_below_step(_, st, PI, iCell, press)
+    lo, hi = st
+    mid = (lo + hi + 1) >> 1
+    go = (lo < hi) && (@inbounds PI[mid, iCell] <= press)
+    stay = (lo < hi) && !go
+    return (go ? mid : lo, stay ? mid - 1 : hi)
+end
+
+# smallest K in [kmin, kmax] with K == kmax or PI[K+1] >= press
+@inline function layer_above_step(_, st, PI, iCell, press)
+    lo, hi = st
+    mid = (lo + hi) >> 1
+    down = (lo < hi) && (@inbounds PI[mid+1, iCell] >= press)
+    up = (lo < hi) && !down
+    return (up ? mid + 1 : lo, down ? mid : hi)
 end
 
 """
@@ -165,38 +170,38 @@ Omega's `findLayerForPress` exactly (PGradRecon.h): start at `khint` clamped to
 `[kmin, kmax]`, step up while `press < PI[k]`, then down while `press > PI[k+1]`.
 Differs from `find_layer_for_press` only when `press` sits exactly on an
 interface, which happens for the sea-floor anchor (e17561c, bbdf6170cc).
-Fixed-trip loops (N each) keep it Enzyme/GPU friendly.
+Evaluated without loops (see the comment in the body).
 """
 @inline function find_layer_hinted(PI, iCell, kmin, kmax, press, khint, ::Val{N}) where {N}
-    k = min(max(khint, kmin), kmax)
-    for _ in 1:N
-        k = (k > kmin && (@inbounds press < PI[k, iCell])) ? k - 1 : k
-    end
-    for _ in 1:N
-        k = (k < kmax && (@inbounds press > PI[k+1, iCell])) ? k + 1 : k
-    end
-    return k
+    # PI is non-decreasing in K, so the downward walk from k0 stops at
+    # min(k0, B), B = the largest K with K == kmin or PI[K] <= press, and the
+    # upward walk from there at max(., A), A = the smallest K with K == kmax or
+    # PI[K+1] >= press: two binary searches with a static iteration count give
+    # the walks' index (no loop left for Enzyme's reverse kernels to cache).
+    k0 = min(max(khint, kmin), kmax)
+    nb = Val(64 - leading_zeros(N))
+    B, _ = static_reduce(layer_below_step, (kmin, kmax), nb, PI, iCell, press)
+    A, _ = static_reduce(layer_above_step, (kmin, kmax), nb, PI, iCell, press)
+    return max(min(k0, B), A)
 end
 
 @kernel function recon_slopes_kernel!(SlopeCt, SlopeSa, Ct, Sa,
                                       PressureMid, minLayerCell,
                                       maxLayerCell, ::Val{N}) where {N}
-    iCell = @index(Global, Linear)
+    k, iCell = @index(Global, NTuple)
     @inbounds begin
         kmin = minLayerCell[iCell]
         kmax = maxLayerCell[iCell]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                klo = k > kmin ? k - 1 : k
-                khi = k < kmax ? k + 1 : k
-                same = klo == khi
-                SlopeCt[k, iCell] = linear_recon_slope(Ct[klo, iCell], Ct[khi, iCell],
-                                                       PressureMid[klo, iCell], PressureMid[khi, iCell],
-                                                       same)
-                SlopeSa[k, iCell] = linear_recon_slope(Sa[klo, iCell], Sa[khi, iCell],
-                                                       PressureMid[klo, iCell], PressureMid[khi, iCell],
-                                                       same)
-            end
+        if k >= kmin && k <= kmax
+            klo = k > kmin ? k - 1 : k
+            khi = k < kmax ? k + 1 : k
+            same = klo == khi
+            SlopeCt[k, iCell] = linear_recon_slope(Ct[klo, iCell], Ct[khi, iCell],
+                                                   PressureMid[klo, iCell], PressureMid[khi, iCell],
+                                                   same)
+            SlopeSa[k, iCell] = linear_recon_slope(Sa[klo, iCell], Sa[khi, iCell],
+                                                   PressureMid[klo, iCell], PressureMid[khi, iCell],
+                                                   same)
         end
     end
 end
@@ -206,8 +211,9 @@ function recon_slopes!(SlopeCt, SlopeSa, Ct, Sa, PressureMid, minLayerCell, maxL
                        nthreads=NTHREADS)
     backend = KA.get_backend(SlopeCt)
     N, nCells = size(SlopeCt)
-    recon_slopes_kernel!(backend, nthreads)(SlopeCt, SlopeSa, Ct, Sa, PressureMid,
-                                            minLayerCell, maxLayerCell, Val(N); ndrange=nCells)
+    recon_slopes_kernel!(backend, column_wg(N))(SlopeCt, SlopeSa, Ct, Sa, PressureMid,
+                                                minLayerCell, maxLayerCell, Val(N);
+                                                ndrange=(N, nCells))
     return nothing
 end
 
@@ -246,8 +252,19 @@ end
 @inline edge_specvol(E, ct, sa, p) = E[1] + E[2] * (ct - E[5]) + E[3] * (sa - E[6]) +
                                      E[4] * (p - E[7])
 
-@inline function recon_at(Ct, Sa, SlopeCt, SlopeSa, PM, PI, c, kminc, kmaxc, p, n)
-    kf = find_layer_for_press(PI, c, kminc, kmaxc, p, n)
+# `find_layer_for_press` with a first guess: the edge layer's own index `khint`
+# is accepted when it already is the answer (the largest K with K == kmin or
+# PI[K] <= press, PI non-decreasing in K), else the binary search runs. Same
+# result as the binary search alone; two loads instead of log2(N) dependent ones
+# in the common case.
+@inline function find_layer_guess(PI, c, kmin, kmax, press, khint, n)
+    kh = min(max(khint, kmin), kmax)
+    @inbounds ok = (kh == kmin || PI[kh, c] <= press) && (kh == kmax || PI[kh+1, c] > press)
+    return ok ? kh : find_layer_for_press(PI, c, kmin, kmax, press, n)
+end
+
+@inline function recon_at(Ct, Sa, SlopeCt, SlopeSa, PM, PI, c, kminc, kmaxc, p, khint, n)
+    kf = find_layer_guess(PI, c, kminc, kmaxc, p, khint, n)
     @inbounds begin
         t = Ct[kf, c] + SlopeCt[kf, c] * (p - PM[kf, c])
         s = Sa[kf, c] + SlopeSa[kf, c] * (p - PM[kf, c])
@@ -255,15 +272,66 @@ end
     return t, s
 end
 
-@kernel function fv_scan_kernel!(DeltaZIncr, DeltaZMoment, DeltaZFixedP,
-                                 PressureMid, PressureInterface,
-                                 GeomZInterface, Ct, Sa,
+# The column scan in two kernels (GPU performance, no loop left for Enzyme's
+# reverse kernels to cache): pass one (matched-pressure integrals) is
+# independent per edge layer and runs one thread per (layer, edge); pass two
+# (sea-floor anchor, then the upward accumulation of pass one's increments) one
+# thread per edge. The quadrature and level loops are unrolled at compile time;
+# the arithmetic of every output is that of the former single kernel.
+@kernel function fv_incr_kernel!(DeltaZIncr, DeltaZMoment,
+                                 PressureMid, PressureInterface, Ct, Sa,
                                  SlopeCt, SlopeSa,
                                  SpecVol, SpecVolDCt, SpecVolDSa,
                                  SpecVolDP, cellsOnEdge,
                                  minLayerCell, maxLayerCell,
                                  minLayerEdgeBot, maxLayerEdgeTop,
                                  n::Val{N}, nq::Val{NQ}) where {N, NQ}
+    k, iEdge = @index(Global, NTuple)
+    @inbounds if k >= minLayerEdgeBot[iEdge] && k <= maxLayerEdgeTop[iEdge]
+        c0 = cellsOnEdge[1, iEdge]
+        c1 = cellsOnEdge[2, iEdge]
+        kmin0 = minLayerCell[c0]; kmax0 = maxLayerCell[c0]
+        kmin1 = minLayerCell[c1]; kmax1 = maxLayerCell[c1]
+        invg = 1.0 / Gravity
+        E = edge_eos(SpecVol, SpecVolDCt, SpecVolDSa, SpecVolDP, Ct, Sa,
+                     PressureMid, c0, c1, k)
+        EdgeTop = 0.5 * (PressureInterface[k, c0] + PressureInterface[k, c1])
+        EdgeBot = 0.5 * (PressureInterface[k+1, c0] + PressureInterface[k+1, c1])
+        EdgeMid = 0.5 * (EdgeTop + EdgeBot)
+        EdgeHalf = 0.5 * (EdgeBot - EdgeTop)
+        incr, moment = maybe_static_reduce(fv_incr_term, (0.0, 0.0), nq, unroll_on(cellsOnEdge),
+                                           nq, EdgeMid, EdgeHalf,
+                                           EdgeTop, E, Ct, Sa, SlopeCt, SlopeSa, PressureMid,
+                                           PressureInterface, c0, kmin0, kmax0, c1, kmin1, kmax1, k,
+                                           n)
+        DeltaZIncr[k, iEdge] = invg * incr
+        DeltaZMoment[k, iEdge] = invg * moment
+    end
+end
+
+@inline function fv_incr_term(iq, acc, nq, EdgeMid, EdgeHalf, EdgeTop, E, Ct, Sa, SlopeCt,
+                              SlopeSa, PM, PI, c0, kmin0, kmax0, c1, kmin1, kmax1, k, n)
+    incr, moment = acc
+    nodes, weights = gauss_legendre(nq)
+    p = EdgeMid + EdgeHalf * nodes[iq]
+    w = EdgeHalf * weights[iq]
+    t0, s0 = recon_at(Ct, Sa, SlopeCt, SlopeSa, PM, PI, c0, kmin0, kmax0, p, k, n)
+    t1, s1 = recon_at(Ct, Sa, SlopeCt, SlopeSa, PM, PI, c1, kmin1, kmax1, p, k, n)
+    dsv = E[2] * (t1 - t0) + E[3] * (s1 - s0)   # matchedPressSpecVolDiff
+    incr += w * dsv
+    moment += w * (p - EdgeTop) * dsv
+    return (incr, moment)
+end
+
+@kernel function fv_anchor_kernel!(DeltaZFixedP, DeltaZIncr,
+                                   PressureMid, PressureInterface,
+                                   GeomZInterface, Ct, Sa,
+                                   SlopeCt, SlopeSa,
+                                   SpecVol, SpecVolDCt, SpecVolDSa,
+                                   SpecVolDP, cellsOnEdge,
+                                   minLayerCell, maxLayerCell,
+                                   minLayerEdgeBot, maxLayerEdgeTop,
+                                   n::Val{N}, nq::Val{NQ}) where {N, NQ}
     iEdge = @index(Global, Linear)
     @inbounds begin
         KTop = minLayerEdgeBot[iEdge]
@@ -273,35 +341,7 @@ end
             c1 = cellsOnEdge[2, iEdge]
             kmin0 = minLayerCell[c0]; kmax0 = maxLayerCell[c0]
             kmin1 = minLayerCell[c1]; kmax1 = maxLayerCell[c1]
-            nodes, weights = gauss_legendre(nq)
             invg = 1.0 / Gravity
-
-            # pass one: matched-pressure integrals over each edge layer
-            for k in 1:N
-                if k >= KTop && k <= KBot
-                    E = edge_eos(SpecVol, SpecVolDCt, SpecVolDSa, SpecVolDP, Ct, Sa,
-                                 PressureMid, c0, c1, k)
-                    EdgeTop = 0.5 * (PressureInterface[k, c0] + PressureInterface[k, c1])
-                    EdgeBot = 0.5 * (PressureInterface[k+1, c0] + PressureInterface[k+1, c1])
-                    EdgeMid = 0.5 * (EdgeTop + EdgeBot)
-                    EdgeHalf = 0.5 * (EdgeBot - EdgeTop)
-                    incr = 0.0
-                    moment = 0.0
-                    for iq in 1:NQ
-                        p = EdgeMid + EdgeHalf * nodes[iq]
-                        w = EdgeHalf * weights[iq]
-                        t0, s0 = recon_at(Ct, Sa, SlopeCt, SlopeSa, PressureMid,
-                                          PressureInterface, c0, kmin0, kmax0, p, n)
-                        t1, s1 = recon_at(Ct, Sa, SlopeCt, SlopeSa, PressureMid,
-                                          PressureInterface, c1, kmin1, kmax1, p, n)
-                        dsv = E[2] * (t1 - t0) + E[3] * (s1 - s0)   # matchedPressSpecVolDiff
-                        incr += w * dsv
-                        moment += w * (p - EdgeTop) * dsv
-                    end
-                    DeltaZIncr[k, iEdge] = invg * incr
-                    DeltaZMoment[k, iEdge] = invg * moment
-                end
-            end
 
             # pass two: anchor near the sea floor, then accumulate up
             # (Omega e17561c, commit bbdf6170cc). The shallower column's floor is
@@ -323,25 +363,10 @@ end
             EA = edge_eos(SpecVol, SpecVolDCt, SpecVolDSa, SpecVolDP, Ct, Sa, PressureMid,
                           c0, KAnchor0, c1, KAnchor1)
             anchor = GeomZInterface[KAnchor1+1, c1] - GeomZInterface[KAnchor0+1, c0]
-            for side in 1:2
-                c     = side == 1 ? c0 : c1
-                kminc = side == 1 ? kmin0 : kmin1
-                kmaxc = side == 1 ? kmax0 : kmax1
-                KAnc  = side == 1 ? KAnchor0 : KAnchor1
-                sgn   = side == 1 ? -1.0 : 1.0
-                ColPress = PressureInterface[KAnc+1, c]
-                Mid  = 0.5 * (AnchorPress + ColPress)
-                Half = 0.5 * (ColPress - AnchorPress)
-                integral = 0.0
-                for iq in 1:NQ
-                    p = Mid + Half * nodes[iq]
-                    w = Half * weights[iq]
-                    t, s = recon_at_hinted(Ct, Sa, SlopeCt, SlopeSa, PressureMid,
-                                           PressureInterface, c, kminc, kmaxc, p, KAnc, n)
-                    integral += w * edge_specvol(EA, t, s, p)
-                end
-                anchor += sgn * invg * integral
-            end
+            anchor = maybe_static_reduce(fv_anchor_side, anchor, Val(2), unroll_on(cellsOnEdge),
+                                         c0, kmin0, kmax0, KAnchor0,
+                                         c1, kmin1, kmax1, KAnchor1, AnchorPress, EA, invg, Ct, Sa,
+                                         SlopeCt, SlopeSa, PressureMid, PressureInterface, n, nq)
             # anchor above the edge's deepest interface: carry it down to the
             # floor with the matched-pressure integrand
             if KDeep != KBot
@@ -350,29 +375,67 @@ end
                 FloorPress = 0.5 * (FloorPress0 + FloorPress1)
                 Mid  = 0.5 * (AnchorPress + FloorPress)
                 Half = 0.5 * (FloorPress - AnchorPress)
-                integral = 0.0
-                for iq in 1:NQ
-                    p = Mid + Half * nodes[iq]
-                    w = Half * weights[iq]
-                    t0, s0 = recon_at_hinted(Ct, Sa, SlopeCt, SlopeSa, PressureMid,
-                                             PressureInterface, c0, kmin0, kmax0, p, KBot, n)
-                    t1, s1 = recon_at_hinted(Ct, Sa, SlopeCt, SlopeSa, PressureMid,
-                                             PressureInterface, c1, kmin1, kmax1, p, KBot, n)
-                    integral += w * (EF[2] * (t1 - t0) + EF[3] * (s1 - s0))
-                end
+                integral = maybe_static_reduce(fv_floor_term, 0.0, nq, unroll_on(cellsOnEdge), nq,
+                                               Mid, Half, EF, Ct, Sa,
+                                               SlopeCt, SlopeSa, PressureMid, PressureInterface, c0,
+                                               kmin0, kmax0, c1, kmin1, kmax1, KBot, n)
                 anchor -= invg * integral
             end
             DeltaZFixedP[KBot+1, iEdge] = anchor
-            accum = 0.0
-            for kk in 1:N
-                k = N + 1 - kk
-                if k >= KTop && k <= KBot
-                    accum += DeltaZIncr[k, iEdge]
-                    DeltaZFixedP[k, iEdge] = anchor + accum
-                end
-            end
+            maybe_static_reduce(fv_accum_step, 0.0, n, unroll_on(cellsOnEdge), iEdge, KTop, KBot,
+                                anchor, DeltaZFixedP,
+                                DeltaZIncr, n)
         end
     end
+end
+
+@inline function fv_anchor_side(side, anchor, c0, kmin0, kmax0, KAnchor0, c1, kmin1, kmax1,
+                                KAnchor1, AnchorPress, EA, invg, Ct, Sa, SlopeCt, SlopeSa, PM,
+                                PI, n, nq)
+    c     = side == 1 ? c0 : c1
+    kminc = side == 1 ? kmin0 : kmin1
+    kmaxc = side == 1 ? kmax0 : kmax1
+    KAnc  = side == 1 ? KAnchor0 : KAnchor1
+    sgn   = side == 1 ? -1.0 : 1.0
+    @inbounds ColPress = PI[KAnc+1, c]
+    Mid  = 0.5 * (AnchorPress + ColPress)
+    Half = 0.5 * (ColPress - AnchorPress)
+    integral = maybe_static_reduce(fv_side_term, 0.0, nq, unroll_on(PI), nq, Mid, Half, EA, Ct, Sa,
+                                   SlopeCt, SlopeSa,
+                                   PM, PI, c, kminc, kmaxc, KAnc, n)
+    anchor += sgn * invg * integral
+    return anchor
+end
+
+@inline function fv_side_term(iq, integral, nq, Mid, Half, EA, Ct, Sa, SlopeCt, SlopeSa, PM, PI,
+                              c, kminc, kmaxc, KAnc, n)
+    nodes, weights = gauss_legendre(nq)
+    p = Mid + Half * nodes[iq]
+    w = Half * weights[iq]
+    t, s = recon_at_hinted(Ct, Sa, SlopeCt, SlopeSa, PM, PI, c, kminc, kmaxc, p, KAnc, n)
+    integral += w * edge_specvol(EA, t, s, p)
+    return integral
+end
+
+@inline function fv_floor_term(iq, integral, nq, Mid, Half, EF, Ct, Sa, SlopeCt, SlopeSa, PM, PI,
+                               c0, kmin0, kmax0, c1, kmin1, kmax1, KBot, n)
+    nodes, weights = gauss_legendre(nq)
+    p = Mid + Half * nodes[iq]
+    w = Half * weights[iq]
+    t0, s0 = recon_at_hinted(Ct, Sa, SlopeCt, SlopeSa, PM, PI, c0, kmin0, kmax0, p, KBot, n)
+    t1, s1 = recon_at_hinted(Ct, Sa, SlopeCt, SlopeSa, PM, PI, c1, kmin1, kmax1, p, KBot, n)
+    integral += w * (EF[2] * (t1 - t0) + EF[3] * (s1 - s0))
+    return integral
+end
+
+@inline function fv_accum_step(kk, accum, iEdge, KTop, KBot, anchor, DeltaZFixedP, DeltaZIncr,
+                               ::Val{N}) where {N}
+    k = N + 1 - kk
+    @inbounds if k >= KTop && k <= KBot
+        accum += DeltaZIncr[k, iEdge]
+        DeltaZFixedP[k, iEdge] = anchor + accum
+    end
+    return accum
 end
 
 @kernel function fv_tendency_kernel!(Tend, PressureInterface, DeltaZFixedP,
@@ -380,28 +443,20 @@ end
                                      SelfAttractionLoading, cellsOnEdge,
                                      dcEdge, minLayerEdgeBot,
                                      maxLayerEdgeTop, ::Val{N}) where {N}
-    iEdge = @index(Global, Linear)
-    @inbounds begin
-        kmin = minLayerEdgeBot[iEdge]
-        kmax = maxLayerEdgeTop[iEdge]
-        if kmax >= kmin
-            c0 = cellsOnEdge[1, iEdge]
-            c1 = cellsOnEdge[2, iEdge]
-            InvDcEdge = 1.0 / dcEdge[iEdge]
-            GradGeoPot = (TidalPotential[c1] - TidalPotential[c0]) * InvDcEdge +
-                         (SelfAttractionLoading[c1] - SelfAttractionLoading[c0]) * InvDcEdge
-            for k in 1:N
-                if k >= kmin && k <= kmax
-                    DeltaPress = 0.5 * ((PressureInterface[k+1, c0] - PressureInterface[k, c0]) +
-                                        (PressureInterface[k+1, c1] - PressureInterface[k, c1]))
-                    LayerMean = DeltaZFixedP[k+1, iEdge]
-                    if DeltaPress > 0.0
-                        LayerMean += DeltaZMoment[k, iEdge] / DeltaPress
-                    end
-                    Tend[k, iEdge] += -Gravity * InvDcEdge * LayerMean - GradGeoPot
-                end
-            end
+    k, iEdge = @index(Global, NTuple)
+    @inbounds if k >= minLayerEdgeBot[iEdge] && k <= maxLayerEdgeTop[iEdge]
+        c0 = cellsOnEdge[1, iEdge]
+        c1 = cellsOnEdge[2, iEdge]
+        InvDcEdge = 1.0 / dcEdge[iEdge]
+        GradGeoPot = (TidalPotential[c1] - TidalPotential[c0]) * InvDcEdge +
+                     (SelfAttractionLoading[c1] - SelfAttractionLoading[c0]) * InvDcEdge
+        DeltaPress = 0.5 * ((PressureInterface[k+1, c0] - PressureInterface[k, c0]) +
+                            (PressureInterface[k+1, c1] - PressureInterface[k, c1]))
+        LayerMean = DeltaZFixedP[k+1, iEdge]
+        if DeltaPress > 0.0
+            LayerMean += DeltaZMoment[k, iEdge] / DeltaPress
         end
+        Tend[k, iEdge] += -Gravity * InvDcEdge * LayerMean - GradGeoPot
     end
 end
 
@@ -434,12 +489,18 @@ function fv_column_scan!(work, PressureMid, PressureInterface, GeomZInterface, C
     1 <= quadrature_points <= 4 || error("QuadraturePoints must be in 1:4")
     backend = KA.get_backend(work.DeltaZIncr)
     N, nEdges = size(work.DeltaZIncr)
-    fv_scan_kernel!(backend, nthreads)(work.DeltaZIncr, work.DeltaZMoment, work.DeltaZFixedP,
-                                       PressureMid, PressureInterface, GeomZInterface, Ct, Sa,
-                                       work.SlopeCt, work.SlopeSa, SpecVol, SpecVolDCt,
-                                       SpecVolDSa, SpecVolDP, cellsOnEdge, minLayerCell,
-                                       maxLayerCell, minLayerEdgeBot, maxLayerEdgeTop,
-                                       Val(N), Val(quadrature_points); ndrange=nEdges)
+    fv_incr_kernel!(backend, column_wg(N))(work.DeltaZIncr, work.DeltaZMoment, PressureMid,
+                                           PressureInterface, Ct, Sa, work.SlopeCt,
+                                           work.SlopeSa, SpecVol, SpecVolDCt, SpecVolDSa,
+                                           SpecVolDP, cellsOnEdge, minLayerCell, maxLayerCell,
+                                           minLayerEdgeBot, maxLayerEdgeTop, Val(N),
+                                           Val(quadrature_points); ndrange=(N, nEdges))
+    fv_anchor_kernel!(backend, nthreads)(work.DeltaZFixedP, work.DeltaZIncr, PressureMid,
+                                         PressureInterface, GeomZInterface, Ct, Sa,
+                                         work.SlopeCt, work.SlopeSa, SpecVol, SpecVolDCt,
+                                         SpecVolDSa, SpecVolDP, cellsOnEdge, minLayerCell,
+                                         maxLayerCell, minLayerEdgeBot, maxLayerEdgeTop,
+                                         Val(N), Val(quadrature_points); ndrange=nEdges)
     return nothing
 end
 
@@ -467,11 +528,11 @@ function pgrad_finite_volume!(Tend, work, PressureMid, PressureInterface, GeomZI
     fv_column_scan!(work, PressureMid, PressureInterface, GeomZInterface, Ct, Sa, SpecVol,
                     SpecVolDCt, SpecVolDSa, SpecVolDP, cellsOnEdge, minLayerCell, maxLayerCell,
                     minLayerEdgeBot, maxLayerEdgeTop; quadrature_points, nthreads)
-    fv_tendency_kernel!(backend, nthreads)(Tend, PressureInterface, work.DeltaZFixedP,
-                                           work.DeltaZMoment, TidalPotential,
-                                           SelfAttractionLoading, cellsOnEdge, dcEdge,
-                                           minLayerEdgeBot, maxLayerEdgeTop, Val(N);
-                                           ndrange=nEdges)
+    fv_tendency_kernel!(backend, column_wg(N))(Tend, PressureInterface, work.DeltaZFixedP,
+                                               work.DeltaZMoment, TidalPotential,
+                                               SelfAttractionLoading, cellsOnEdge, dcEdge,
+                                               minLayerEdgeBot, maxLayerEdgeTop, Val(N);
+                                               ndrange=(N, nEdges))
     return Tend
 end
 
@@ -482,21 +543,13 @@ end
                                     cellsOnEdge, dcEdge,
                                     minLayerEdgeBot, maxLayerEdgeTop,
                                     ::Val{N}) where {N}
-    iEdge = @index(Global, Linear)
-    @inbounds begin
-        kmin = minLayerEdgeBot[iEdge]
-        kmax = maxLayerEdgeTop[iEdge]
-        if kmax >= kmin
-            c0 = cellsOnEdge[1, iEdge]
-            c1 = cellsOnEdge[2, iEdge]
-            MeanSpecVol = 0.5 * (DepthMeanSpecVol[c0] + DepthMeanSpecVol[c1])
-            t = MeanSpecVol * (BtrPressAnomaly[c1] - BtrPressAnomaly[c0]) * (1.0 / dcEdge[iEdge])
-            for k in 1:N
-                if k >= kmin && k <= kmax
-                    Tend[k, iEdge] += t
-                end
-            end
-        end
+    k, iEdge = @index(Global, NTuple)
+    @inbounds if k >= minLayerEdgeBot[iEdge] && k <= maxLayerEdgeTop[iEdge]
+        c0 = cellsOnEdge[1, iEdge]
+        c1 = cellsOnEdge[2, iEdge]
+        MeanSpecVol = 0.5 * (DepthMeanSpecVol[c0] + DepthMeanSpecVol[c1])
+        t = MeanSpecVol * (BtrPressAnomaly[c1] - BtrPressAnomaly[c0]) * (1.0 / dcEdge[iEdge])
+        Tend[k, iEdge] += t
     end
 end
 
@@ -505,9 +558,9 @@ function pgrad_barotropic!(Tend, BtrPressAnomaly, DepthMeanSpecVol, cellsOnEdge,
                            minLayerEdgeBot, maxLayerEdgeTop; nthreads=NTHREADS)
     backend = KA.get_backend(Tend)
     N, nEdges = size(Tend)
-    barotropic_kernel!(backend, nthreads)(Tend, BtrPressAnomaly, DepthMeanSpecVol, cellsOnEdge,
-                                          dcEdge, minLayerEdgeBot, maxLayerEdgeTop, Val(N);
-                                          ndrange=nEdges)
+    barotropic_kernel!(backend, column_wg(N))(Tend, BtrPressAnomaly, DepthMeanSpecVol,
+                                              cellsOnEdge, dcEdge, minLayerEdgeBot,
+                                              maxLayerEdgeTop, Val(N); ndrange=(N, nEdges))
     return Tend
 end
 

@@ -122,11 +122,11 @@ end
         fV = PD.fᵛ .+ 1e-4
         vv(uu, hh) = begin
             o1 = zeros(PN, pnV); o2 = zeros(PN, pnV); o3 = zeros(PN, pnV)
-            UOP.olh_vort_vertex!(pbe, 64)(o1, o2, o3, hh, uu, PD.cellsOnVertex, PD.edgesOnVertex,
+            UOP.olh_vort_vertex!(pbe, UOP.column_wg(PN))(o1, o2, o3, hh, uu, PD.cellsOnVertex, PD.edgesOnVertex,
                                           PD.edgeSignOnVertex, PD.kiteAreasOnVertex,
                                           PD.areaTriangle, PE.dcEdge, fV, pa.minLC,
                                           pa.maxLC, pa.minLET, pa.maxLEB, pH.minLVT, pH.maxLVB,
-                                          PVN, PVVD, ndrange=pnV)
+                                          PVN, PVVD, ndrange=(PN, pnV))
             pwsum(wv, o1) + 1e2 * pwsum(wn, o2) + 1e6 * pwsum(wp, o3)
         end
         padfd("olh_vort_vertex! wrt velocity", x -> vv(x, h), u; rel=1e-2)
@@ -134,8 +134,8 @@ end
         nr = randn(rng, PN, pnV); np = randn(rng, PN, pnV); we = randn(rng, PN, pnE)
         ve(x) = begin
             a = zeros(PN, pnE); b = zeros(PN, pnE)
-            UOP.olh_vort_edge!(pbe, 64)(a, b, x, np, PE.verticesOnEdge, pa.minLET, pa.maxLEB,
-                                        PVN, ndrange=pnE)
+            UOP.olh_vort_edge!(pbe, UOP.column_wg(PN))(a, b, x, np, PE.verticesOnEdge, pa.minLET, pa.maxLEB,
+                                        PVN, ndrange=(PN, pnE))
             pwsum(we, a) + pwsum(we, b)
         end
         padfd("olh_vort_edge! wrt vertex vorticity", ve, nr; rel=1e-2)
@@ -144,9 +144,9 @@ end
         wc = randn(rng, PN, pnC)
         dv(x) = begin
             out = zeros(PN, pnC)
-            UOP.olh_vel_div_cell!(pbe, 64)(out, x, PC.nEdgesOnCell, PC.edgesOnCell,
+            UOP.olh_vel_div_cell!(pbe, UOP.column_wg(PN))(out, x, PC.nEdgesOnCell, PC.edgesOnCell,
                                            PC.edgeSignOnCell, PE.dvEdge, PC.areaCell, pa.minLC,
-                                           pa.maxLC, PVN, PVME, ndrange=pnC)
+                                           pa.maxLC, PVN, PVME, ndrange=(PN, pnC))
             pwsum(wc, out)
         end
         padfd("olh_vel_div_cell! wrt velocity", dv, u; rel=1e-2)
@@ -154,8 +154,8 @@ end
         we = randn(rng, PN, pnE)
         de(d, r) = begin
             out = zeros(PN, pnE)
-            UOP.olh_del2_edge!(pbe, 64)(out, d, r, PE.cellsOnEdge, PE.verticesOnEdge, PE.dcEdge,
-                                        PE.dvEdge, pa.minLEB, pa.maxLET, PVN, ndrange=pnE)
+            UOP.olh_del2_edge!(pbe, UOP.column_wg(PN))(out, d, r, PE.cellsOnEdge, PE.verticesOnEdge, PE.dcEdge,
+                                        PE.dvEdge, pa.minLEB, pa.maxLET, PVN, ndrange=(PN, pnE))
             pwsum(we, out)
         end
         padfd("olh_del2_edge! wrt divergence", x -> de(x, rv), div; rel=1e-2)
@@ -163,17 +163,17 @@ end
         d2 = masked_edge(1e-9 .* randn(rng, PN, pnE)); wv = randn(rng, PN, pnV)
         dc(x) = begin
             out = zeros(PN, pnC)
-            UOP.olh_del2_cell!(pbe, 64)(out, x, PC.nEdgesOnCell, PC.edgesOnCell,
+            UOP.olh_del2_cell!(pbe, UOP.column_wg(PN))(out, x, PC.nEdgesOnCell, PC.edgesOnCell,
                                         PC.edgeSignOnCell, PE.dvEdge, PC.areaCell, pa.minLEB,
-                                        pa.maxLET, pa.minLC, pa.maxLC, PVN, PVME, ndrange=pnC)
+                                        pa.maxLET, pa.minLC, pa.maxLC, PVN, PVME, ndrange=(PN, pnC))
             pwsum(wc, out)
         end
         padfd("olh_del2_cell! wrt Del2Edge", dc, d2; rel=1e-2)
         dvx(x) = begin
             out = zeros(PN, pnV)
-            UOP.olh_del2_vertex!(pbe, 64)(out, x, PD.edgesOnVertex, PD.edgeSignOnVertex,
+            UOP.olh_del2_vertex!(pbe, UOP.column_wg(PN))(out, x, PD.edgesOnVertex, PD.edgeSignOnVertex,
                                           PD.areaTriangle, PE.dcEdge, pa.minLET, pa.maxLEB,
-                                          pH.minLVT, pH.maxLVB, PVN, PVVD, ndrange=pnV)
+                                          pH.minLVT, pH.maxLVB, PVN, PVVD, ndrange=(PN, pnV))
             pwsum(wv, out)
         end
         padfd("olh_del2_vertex! wrt Del2Edge", dvx, d2; rel=1e-2)
@@ -184,9 +184,9 @@ end
         for withF in (true, false)
             pv(x, f) = begin
                 out = zeros(PN, pnE)
-                UOP.olh_pv_flux!(pbe, 64)(out, nre, npe, f, x, PE.nEdgesOnEdge, PE.edgesOnEdge,
+                UOP.olh_pv_flux!(pbe, UOP.column_wg(PN))(out, nre, npe, f, x, PE.nEdgesOnEdge, PE.edgesOnEdge,
                                           PE.weightsOnEdge, pa.minLEB, pa.maxLET, PVN, PVMEE,
-                                          Val(withF), ndrange=pnE)
+                                          Val(withF), ndrange=(PN, pnE))
                 pwsum(we, out)
             end
             padfd("olh_pv_flux! (WithF=$withF) wrt velocity", x -> pv(x, fh), u; rel=1e-2)
@@ -195,8 +195,8 @@ end
         ke = 1e-3 .* rand(rng, PN, pnC)
         kg(x) = begin
             out = zeros(PN, pnE)
-            UOP.olh_ke_grad!(pbe, 64)(out, x, PE.cellsOnEdge, PE.dcEdge, pa.minLEB, pa.maxLET,
-                                      PVN, ndrange=pnE)
+            UOP.olh_ke_grad!(pbe, UOP.column_wg(PN))(out, x, PE.cellsOnEdge, PE.dcEdge, pa.minLEB, pa.maxLET,
+                                      PVN, ndrange=(PN, pnE))
             pwsum(we, out)
         end
         padfd("olh_ke_grad! wrt KE", kg, ke; rel=1e-2)
@@ -204,8 +204,8 @@ end
         # (s: the per-edge HorzMesh mesh scaling, `nothing` when off)
         vd(x, d, s=nothing) = begin
             out = zeros(PN, pnE)
-            UOP.olh_vel_diff!(pbe, 64)(out, d, rv, PE.cellsOnEdge, PE.verticesOnEdge, PE.dcEdge,
-                                       PE.dvEdge, x, s, pa.minLEB, pa.maxLET, PVN, ndrange=pnE)
+            UOP.olh_vel_diff!(pbe, UOP.column_wg(PN))(out, d, rv, PE.cellsOnEdge, PE.verticesOnEdge, PE.dcEdge,
+                                       PE.dvEdge, x, s, pa.minLEB, pa.maxLET, PVN, ndrange=(PN, pnE))
             pwsum(we, out)
         end
         padfd("olh_vel_diff! wrt viscosity", x -> vd(x, div), [10.0])
@@ -215,9 +215,9 @@ end
         d2d = 1e-12 .* randn(rng, PN, pnC); d2v = 1e-12 .* randn(rng, PN, pnV)
         hd(x, d, s=nothing) = begin
             out = zeros(PN, pnE)
-            UOP.olh_vel_hyperdiff!(pbe, 64)(out, d, d2v, PE.cellsOnEdge, PE.verticesOnEdge,
+            UOP.olh_vel_hyperdiff!(pbe, UOP.column_wg(PN))(out, d, d2v, PE.cellsOnEdge, PE.verticesOnEdge,
                                             PE.dcEdge, PE.dvEdge, x, s, pa.minLEB, pa.maxLET,
-                                            PVN, ndrange=pnE)
+                                            PVN, ndrange=(PN, pnE))
             pwsum(we, out)
         end
         padfd("olh_vel_hyperdiff! wrt [ViscDel4, DivFactor]", x -> hd(x, d2d), [1.2e11, 1.0])
@@ -230,10 +230,10 @@ end
         for O in (2, 3)
             vs(x) = begin
                 fl = zeros(2, PN + 1, pnC); lo = zeros(2, PN + 1, pnC); out = zeros(2, PN, pnC)
-                UOP.olv_vert_flux!(pbe, 64)(fl, lo, x, h, ww, c3, pa.minLC, pa.maxLC, Val(2),
-                                            PVN, Val(O), Val(false), ndrange=pnC)
-                UOP.olv_vert_std_tend!(pbe, 64)(out, fl, pa.minLC, pa.maxLC, Val(2), PVN,
-                                                ndrange=pnC)
+                UOP.olv_vert_flux!(pbe, UOP.column_wg(PN + 1))(fl, lo, x, h, ww, c3, pa.minLC, pa.maxLC, Val(2),
+                                            PVN, Val(O), Val(false), ndrange=(PN + 1, pnC))
+                UOP.olv_vert_std_tend!(pbe, UOP.column_wg(PN))(out, fl, pa.minLC, pa.maxLC, Val(2), PVN,
+                                                ndrange=(PN, pnC))
                 pwsum(wt, out)
             end
             padfd("olv_vert_flux! + olv_vert_std_tend! (order $O) wrt tracers", vs, tr)
@@ -241,8 +241,8 @@ end
         vf(x) = begin
             fl = zeros(2, PN + 1, pnC); lo = zeros(2, PN + 1, pnC); out = zeros(2, PN, pnC)
             fi = zeros(2, PN, pnC); fo = zeros(2, PN, pnC); wk = zeros(2, PN, pnC)
-            UOP.olv_vert_flux!(pbe, 64)(fl, lo, tr, h, x, c3, pa.minLC, pa.maxLC, Val(2), PVN,
-                                        Val(3), Val(true), ndrange=pnC)
+            UOP.olv_vert_flux!(pbe, UOP.column_wg(PN + 1))(fl, lo, tr, h, x, c3, pa.minLC, pa.maxLC, Val(2), PVN,
+                                        Val(3), Val(true), ndrange=(PN + 1, pnC))
             UOP.olv_vert_fct_tend!(pbe, 64)(out, fi, fo, wk, tr, h, x, fl, lo, pdt, pa.minLC,
                                             pa.maxLC, Val(2), PVN, ndrange=pnC)
             pwsum(wt, out)
@@ -258,13 +258,13 @@ end
         VMA = Val(size(TV.advCellsForEdge, 1))
         hs(x) = begin
             ho = zeros(2, PN, pnE); out = zeros(2, PN, pnC)
-            UOP.olt_std_flux_edge!(pbe, 64)(ho, x, F, PE.cellsOnEdge, PE.dvEdge,
+            UOP.olt_std_flux_edge!(pbe, UOP.column_wg(PN))(ho, x, F, PE.cellsOnEdge, PE.dvEdge,
                                             TV.nAdvCellsForEdge, TV.advCellsForEdge, TV.advCoefs,
                                             TV.advCoefs3rd, TV.advMaskHighOrder, TV.coef3rd,
-                                            pa.minLEB, pa.maxLET, Val(2), PVN, VMA, ndrange=pnE)
-            UOP.olt_std_flux_div!(pbe, 64)(out, ho, PC.nEdgesOnCell, PC.edgesOnCell,
+                                            pa.minLEB, pa.maxLET, Val(2), PVN, VMA, ndrange=(PN, pnE))
+            UOP.olt_std_flux_div!(pbe, UOP.column_wg(PN))(out, ho, PC.nEdgesOnCell, PC.edgesOnCell,
                                            PC.edgeSignOnCell, PC.areaCell, pa.minLEB, pa.maxLET,
-                                           pa.minLC, pa.maxLC, Val(2), PVN, PVME, ndrange=pnC)
+                                           pa.minLC, pa.maxLC, Val(2), PVN, PVME, ndrange=(PN, pnC))
             pwsum(wt, out)
         end
         padfd("olt_std_flux_edge! + olt_std_flux_div! wrt tracers", hs, tr; rel=1e-2)
@@ -272,25 +272,25 @@ end
             hp = zeros(PN, pnC); hpi = zeros(PN, pnC); tmn = zeros(2, PN, pnC); tmx = zeros(2, PN, pnC)
             hi = zeros(2, PN, pnE); lo = zeros(2, PN, pnE); wk = zeros(2, PN, pnC)
             fi = zeros(2, PN, pnC); fo = zeros(2, PN, pnC); out = zeros(2, PN, pnC)
-            UOP.olt_hprov!(pbe, 64)(hp, hpi, h, F, PC.nEdgesOnCell, PC.edgesOnCell,
+            UOP.olt_hprov!(pbe, UOP.column_wg(PN))(hp, hpi, h, F, PC.nEdgesOnCell, PC.edgesOnCell,
                                     PC.edgeSignOnCell, PE.dvEdge, PC.areaCell, pdt, pa.minLC,
-                                    pa.maxLC, PVN, PVME, ndrange=pnC)
-            UOP.olt_minmax!(pbe, 64)(tmn, tmx, x, PC.nEdgesOnCell, PC.cellsOnCell, pa.minLC,
-                                     pa.maxLC, Val(2), PVN, PVME, ndrange=pnC)
-            UOP.olt_fct_edge_flux!(pbe, 64)(hi, lo, x, F, PE.cellsOnEdge, PE.dvEdge,
+                                    pa.maxLC, PVN, PVME, ndrange=(PN, pnC))
+            UOP.olt_minmax!(pbe, UOP.column_wg(PN))(tmn, tmx, x, PC.nEdgesOnCell, PC.cellsOnCell, pa.minLC,
+                                     pa.maxLC, Val(2), PVN, PVME, ndrange=(PN, pnC))
+            UOP.olt_fct_edge_flux!(pbe, UOP.column_wg(PN))(hi, lo, x, F, PE.cellsOnEdge, PE.dvEdge,
                                             TV.nAdvCellsForEdge, TV.advCellsForEdge, TV.advCoefs,
                                             TV.advCoefs3rd, TV.advMaskHighOrder, TV.coef3rd,
                                             pa.minLEB, pa.maxLET, pa.minLC, pa.maxLC, Val(2), PVN,
-                                            VMA, ndrange=pnE)
-            UOP.olt_fct_in_out!(pbe, 64)(wk, fi, fo, x, h, hpi, lo, hi, tmn, tmx,
+                                            VMA, ndrange=(PN, pnE))
+            UOP.olt_fct_in_out!(pbe, UOP.column_wg(PN))(wk, fi, fo, x, h, hpi, lo, hi, tmn, tmx,
                                          PC.nEdgesOnCell, PC.edgesOnCell, PC.edgeSignOnCell,
                                          PC.areaCell, pdt, pa.minLEB, pa.maxLET, pa.minLC,
-                                         pa.maxLC, Val(2), PVN, PVME, ndrange=pnC)
-            UOP.olt_fct_rescale!(pbe, 64)(hi, fi, fo, PE.cellsOnEdge, pa.minLEB, pa.maxLET,
-                                          Val(2), PVN, ndrange=pnE)
-            UOP.olt_fct_accumulate!(pbe, 64)(out, wk, hi, PC.nEdgesOnCell, PC.edgesOnCell,
+                                         pa.maxLC, Val(2), PVN, PVME, ndrange=(PN, pnC))
+            UOP.olt_fct_rescale!(pbe, UOP.column_wg(PN))(hi, fi, fo, PE.cellsOnEdge, pa.minLEB, pa.maxLET,
+                                          Val(2), PVN, ndrange=(PN, pnE))
+            UOP.olt_fct_accumulate!(pbe, UOP.column_wg(PN))(out, wk, hi, PC.nEdgesOnCell, PC.edgesOnCell,
                                              PC.edgeSignOnCell, PC.areaCell, pa.minLEB, pa.maxLET,
-                                             pa.minLC, pa.maxLC, Val(2), PVN, PVME, ndrange=pnC)
+                                             pa.minLC, pa.maxLC, Val(2), PVN, PVME, ndrange=(PN, pnC))
             pwsum(wt, out)
         end
         # the limiter switches at the kinks of min/max: keep the FD step small
@@ -300,15 +300,15 @@ end
         t = masked_edge(1e-6 .* randn(rng, PN, pnE)); we = randn(rng, PN, pnE)
         uv(x) = begin
             out = zeros(PN, pnE)
-            UOP.olu_update_velocity!(pbe, 64)(out, u, x, pdt, pa.minLEB, pa.maxLET, Val(1 / 6),
-                                              PVN, ndrange=pnE)
+            UOP.olu_update_velocity!(pbe, UOP.column_wg(PN))(out, u, x, pdt, pa.minLEB, pa.maxLET, Val(1 / 6),
+                                              PVN, ndrange=(PN, pnE))
             pwsum(we, out)
         end
         padfd("olu_update_velocity! wrt tendency", uv, t; rel=1e-2)
         ac(x) = begin
             out = copy(u)
-            UOP.olu_accumulate!(pbe, 64)(out, x, pdt, pa.minLEB, pa.maxLET, Val(1 / 3), PVN,
-                                         ndrange=pnE)
+            UOP.olu_accumulate!(pbe, UOP.column_wg(PN))(out, x, pdt, pa.minLEB, pa.maxLET, Val(1 / 3), PVN,
+                                         ndrange=(PN, pnE))
             pwsum(we, out)
         end
         padfd("olu_accumulate! wrt tendency", ac, t; rel=1e-2)
@@ -316,19 +316,19 @@ end
         h1 = masked_cell(h .+ 1e-3 .* rand(rng, PN, pnC)); wt = randn(rng, 2, PN, pnC)
         tw(x) = begin
             acc = zeros(2, PN, pnC)
-            UOP.olu_weight_tracers!(pbe, 64)(acc, x, h, pa.minLC, pa.maxLC, Val(2), PVN,
-                                             ndrange=pnC)
-            UOP.olu_accumulate_tracers!(pbe, 64)(acc, tt, pdt, pa.minLC, pa.maxLC, Val(1 / 6),
-                                                 Val(2), PVN, ndrange=pnC)
-            UOP.olu_finalize_tracers!(pbe, 64)(acc, h1, pa.minLC, pa.maxLC, Val(2), PVN,
-                                               ndrange=pnC)
+            UOP.olu_weight_tracers!(pbe, UOP.column_wg(PN))(acc, x, h, pa.minLC, pa.maxLC, Val(2), PVN,
+                                             ndrange=(PN, pnC))
+            UOP.olu_accumulate_tracers!(pbe, UOP.column_wg(PN))(acc, tt, pdt, pa.minLC, pa.maxLC, Val(1 / 6),
+                                                 Val(2), PVN, ndrange=(PN, pnC))
+            UOP.olu_finalize_tracers!(pbe, UOP.column_wg(PN))(acc, h1, pa.minLC, pa.maxLC, Val(2), PVN,
+                                               ndrange=(PN, pnC))
             pwsum(wt, acc)
         end
         padfd("olu_weight/accumulate/finalize_tracers! wrt tracers", tw, tr)
         tu(x) = begin
             out = zeros(2, PN, pnC)
-            UOP.olu_update_tracers!(pbe, 64)(out, tr, h, x, tt, pdt, pa.minLC, pa.maxLC,
-                                             Val(0.5), Val(2), PVN, ndrange=pnC)
+            UOP.olu_update_tracers!(pbe, UOP.column_wg(PN))(out, tr, h, x, tt, pdt, pa.minLC, pa.maxLC,
+                                             Val(0.5), Val(2), PVN, ndrange=(PN, pnC))
             pwsum(wt, out)
         end
         padfd("olu_update_tracers! wrt new thickness", tu, h1)

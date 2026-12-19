@@ -47,6 +47,7 @@ module OmegaKPP
 using KernelAbstractions
 const KA = KernelAbstractions
 using ..OmegaConstants
+import ..static_reduce, ..static_foreach, ..maybe_static_reduce, ..column_wg, ..unroll_on
 using ..OmegaVertMix: shear_coeff, compute_grad_richardson!, smooth_121!
 # Kokkos::pow is the C library pow in Omega's CPU build (CUDA's on GPUs)
 using ..CLibm: libm_pow
@@ -171,20 +172,24 @@ the tested Omega patch `kppOSBLIndexTol`. `Tol` is a compile-time constant; with
 `Tol == 0` the test is Omega e17561c's.
 """
 @inline function osbl_index(zInt, c, kmin, kmax, Ssh, d, ::Val{N}, ::Val{Tol}=Val(0.0)) where {N, Tol}
-    res = kmax
-    found = false
-    for k in 1:N
-        if k >= kmin && k < kmax && !found
-            za = Ssh - zInt[k, c]
-            zb = Ssh - zInt[k+1, c]
-            hit = Tol > 0.0 ? (d >= za - Tol && d <= zb + Tol) : (d >= za && d <= zb)
-            if hit
-                res = k
-                found = true
-            end
+    # (level loop unrolled at compile time: no loop in reverse mode)
+    res, _ = maybe_static_reduce(osbl_index_term, (kmax, false), Val(N), unroll_on(zInt), zInt, c,
+                                 kmin, kmax, Ssh, d, Val(Tol))
+    return res
+end
+
+@inline function osbl_index_term(k, acc, zInt, c, kmin, kmax, Ssh, d, ::Val{Tol}) where {Tol}
+    res, found = acc
+    @inbounds if k >= kmin && k < kmax && !found
+        za = Ssh - zInt[k, c]
+        zb = Ssh - zInt[k+1, c]
+        hit = Tol > 0.0 ? (d >= za - Tol && d <= zb + Tol) : (d >= za && d <= zb)
+        if hit
+            res = k
+            found = true
         end
     end
-    return res
+    return (res, found)
 end
 
 @inline function langmuir_enhancement(Wind10m, UStar, HBL)
@@ -198,26 +203,20 @@ end
     return _fmin(2.0, _fmax(1.0, RL))
 end
 
-@inline _tset(t::NTuple{M, T}, v, j) where {M, T} = ntuple(i -> i == j ? T(v) : t[i], Val(M))
-
 # ---------------------------------------------------------------------------
 # Potential density, surface forcing, Langmuir factor
 # ---------------------------------------------------------------------------
 @kernel function pot_density_kernel!(rho, svDisp, minLC, maxLC,
                                      ::Val{N}) where {N}
-    c = @index(Global, Linear)
-    @inbounds for k in 1:N
-        if k >= minLC[c] && k <= maxLC[c]
-            rho[k, c] = 1.0 / _kmax(1.0e-12, svDisp[k, c])
-        end
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
+        rho[k, c] = 1.0 / _kmax(1.0e-12, svDisp[k, c])
     end
 end
 
 @kernel function ref_pressure_kernel!(refP, sfcP, ::Val{N}) where {N}
-    c = @index(Global, Linear)
-    @inbounds for k in 1:N
-        refP[k, c] = sfcP[c]
-    end
+    k, c = @index(Global, NTuple)
+    @inbounds refP[k, c] = sfcP[c]
 end
 
 @kernel function kpp_sfc_forcing_kernel!(uStar, b0, stressZ, stressM, F,
@@ -274,14 +273,12 @@ end
 # ---------------------------------------------------------------------------
 @kernel function osbl_diag_init_kernel!(riBulk, riShear, vt2, bJump, minLC, maxLC,
                                         ::Val{N}) where {N}
-    c = @index(Global, Linear)
-    @inbounds for k in 1:N+1
-        if k >= minLC[c] && k <= maxLC[c] + 1
-            riBulk[k, c] = 0.0
-            riShear[k, c] = 0.0
-            vt2[k, c] = 0.0
-            bJump[k, c] = 0.0
-        end
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c] + 1
+        riBulk[k, c] = 0.0
+        riShear[k, c] = 0.0
+        vt2[k, c] = 0.0
+        bJump[k, c] = 0.0
     end
 end
 
@@ -292,18 +289,235 @@ end
 # 33 values, above Julia's `max_tuple_splat = 32`; the splat is then not inferred
 # and the CUDA compile fails (InvalidIRError: jl_f__apply_iterate). Keep kernels
 # well below 30 arguments.
-@kernel function osbl_search_kernel!(osbl, osblIdx, riBulk, riShear, vt2, bJump,
-                                     rho, u, vt, uStar, b0,
-                                     bvf, iceFrac, lfac, zInt,
-                                     zMid, ssh, meshc, minLC, maxLC,
-                                     minLEB, maxLET, P,
-                                     ::Val{N}, ::Val{ME}, ::Val{Full},
-                                     ::Val{Tol}=Val(0.0), ::Val{TopFix}=Val(0)) where {N, ME, Full, Tol, TopFix}
-    c = @index(Global, Linear)
+# OSBL search in two kernels (no data-dependent loop left for Enzyme's reverse
+# kernels): (1) one thread per (layer K, cell) computes the bulk-Richardson
+# diagnostics of layer K, recomputing the surface-layer averages from the top
+# (2) one thread per cell finds the first critical crossing, clears the
+# diagnostics below it (the former kernel stopped there unless Full) and
+# interpolates the OSBL depth.
+#
+# The surface-layer averages: the former kernel advanced them incrementally
+# from layer to layer (while depth(next interface) < SurfLayerDepth(K)).
+# SurfLayerDepth = SLE * (Ssh - zInt[K+1]) does not decrease with K, so every
+# step taken for an earlier layer is also taken for K: starting from the top
+# for each K takes the same steps in the same order and gives the same sums
+# bit for bit. The steps are unrolled over N with a `going` flag.
+@kernel function osbl_profile_kernel!(riBulk, riShear, vt2, bJump,
+                                      rho, u, vt, uStar, b0,
+                                      bvf, lfac, zInt, zMid, ssh, meshc, minLC, maxLC,
+                                      minLEB, maxLET, P,
+                                      ::Val{N}, ::Val{ME}, ::Val{U},
+                                      ::Val{TopFix}=Val(0)) where {N, ME, U, TopFix}
+    K, c = @index(Global, NTuple)
     nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge = meshc
     @inbounds begin
-        UStar = uStar[c]
-        BuoyFlux = b0[c]
+        KMin = Int(minLC[c])
+        KMax = Int(maxLC[c])
+        Ssh = ssh[c]
+        KInt = K + 1
+        ZDepth = Ssh - zInt[min(KInt, N + 1), c]
+        if !(KMin < 1 || KMin > N || KMax < KMin) && K >= KMin && K <= KMax &&
+           !(ZDepth < NumericalTolerance)
+            UStar = uStar[c]
+            BuoyFlux = b0[c]
+            ZCenter = Ssh - zMid[K, c]
+            RiCritical = P[1]
+            SLE = P[2]
+            RiScaling = 1.0 - 0.5 * SLE
+            BuoyFluxEff = BuoyFlux * lfac[c]
+            CSUnres = 24.0 * sqrt(17.0)
+            VtCoef = sqrt(0.2 / _fmax(NumericalTolerance, CSUnres * SLE)) / (VonKar * VonKar)
+            NEdges = nEdgesOnCell[c]
+            InvAreaCell = 1.0 / areaCell[c]
+            SurfLayerDepth = SLE * ZDepth
+
+            # cell surface-layer density average
+            ThickTop = abs(zInt[KMin+1, c] - zInt[KMin, c])
+            RhoTop = rho[KMin, c]
+            if TopFix == 2
+                # Omega issue draft 03, anomaly form: the surface-layer density is
+                # accumulated as an anomaly from the top value as well (SumDRho)
+                _, SumThickness, SumRho, SumDRho, _ =
+                    maybe_static_reduce(osbl_cell_step_anom,
+                                        (KMin, ThickTop, rho[KMin, c] * ThickTop, 0.0, true),
+                                        Val(N), Val(U), K, c, Ssh, SurfLayerDepth, zInt, rho,
+                                        RhoTop, Val(N))
+            else
+                _, SumThickness, SumRho, _ = maybe_static_reduce(osbl_cell_step,
+                                                                 (KMin, ThickTop,
+                                                                  rho[KMin, c] * ThickTop, true),
+                                                                 Val(N), Val(U), K, c, Ssh,
+                                                                 SurfLayerDepth, zInt, rho, Val(N))
+                SumDRho = 0.0
+            end
+            InvSumThickness = 1.0 / SumThickness
+            RhoAvgSurf = SumRho * InvSumThickness
+            RhoK = rho[K, c]
+            DeltaRho = RhoK - RhoAvgSurf
+            if TopFix == 1 && K == KMin
+                DeltaRho = 0.0                 # issue draft 03, form 1
+            elseif TopFix == 2
+                DeltaRho = (RhoK - RhoTop) - SumDRho * InvSumThickness
+            end
+            DeltaB = Gravity * DeltaRho / RhoSw
+            bJump[KInt, c] = DeltaB
+
+            # per-edge surface-layer velocity averages and the shear
+            DeltaVSq, EdgeWeightSum = maybe_static_reduce(osbl_edge_shear, (0.0, 0.0), Val(ME),
+                                                          Val(U), K, c, NEdges, InvAreaCell,
+                                                          SurfLayerDepth, edgesOnCell,
+                                                          cellsOnCell, dcEdge, dvEdge, minLEB,
+                                                          maxLET, zInt, ssh, u, vt, Val(N),
+                                                          Val(U))
+            if EdgeWeightSum > 0.0
+                DeltaVSq /= EdgeWeightSum
+            end
+            riShear[KInt, c] = DeltaVSq
+
+            WTurb = 0.0
+            if UStar > NumericalTolerance
+                U3 = UStar * UStar * UStar
+                Zeta = SLE * ZDepth * VonKar * BuoyFluxEff / _fmax(U3, Tiny)
+                WTurb = VonKar * UStar * phi_inv_scalar(Zeta)
+            elseif BuoyFluxEff < 0.0
+                WS3 = -CMoS * SLE * ZDepth * VonKar * BuoyFluxEff
+                WTurb = VonKar * libm_pow(_kmax(WS3, 0.0), 1.0 / 3.0)
+            end
+
+            NInt = sqrt(_kmax(0.0, bvf[KInt, c]))
+            Cv = NInt < 0.002 ? (2.1 - 200.0 * NInt) : 1.7
+            Vt2 = _fmax(MinUnresolvedShearSq,
+                        Cv * VtCoef * ZCenter * NInt * WTurb / RiCritical)
+            vt2[KInt, c] = Vt2
+            VelScaleSq = DeltaVSq + Vt2
+            RiBulk = RiScaling * DeltaB * ZCenter / VelScaleSq
+            riBulk[KInt, c] = RiBulk
+        end
+    end
+end
+
+# one step of the cell surface-layer advance (the former `while` loop body)
+@inline function osbl_cell_step(j, acc, K, c, Ssh, SurfLayerDepth, zInt, rho, ::Val{N}) where {N}
+    # (branch-free select form, same values: a data-dependent branch here, unrolled
+    # N times, blows up Enzyme's GPU compile; loads are clamped in bounds and only
+    # used when the step is taken, where the clamp does not change them)
+    ks, st, sr, going = acc
+    @inbounds begin
+        take = going && ks < K && (Ssh - zInt[ks+1, c]) < SurfLayerDepth
+        k1 = min(ks + 1, N)
+        DZ = abs(zInt[k1+1, c] - zInt[k1, c])
+        st1 = st + DZ
+        sr1 = sr + rho[k1, c] * DZ
+    end
+    return (ifelse(take, ks + 1, ks), ifelse(take, st1, st), ifelse(take, sr1, sr), take)
+end
+
+# `osbl_cell_step` plus the anomaly sum sum((rho_k - RhoTop) h_k) (TopFix == 2)
+@inline function osbl_cell_step_anom(j, acc, K, c, Ssh, SurfLayerDepth, zInt, rho, RhoTop,
+                                     ::Val{N}) where {N}
+    ks, st, sr, sd, going = acc
+    @inbounds begin
+        take = going && ks < K && (Ssh - zInt[ks+1, c]) < SurfLayerDepth
+        k1 = min(ks + 1, N)
+        DZ = abs(zInt[k1+1, c] - zInt[k1, c])
+        st1 = st + DZ
+        sr1 = sr + rho[k1, c] * DZ
+        sd1 = sd + (rho[k1, c] - RhoTop) * DZ
+    end
+    return (ifelse(take, ks + 1, ks), ifelse(take, st1, st), ifelse(take, sr1, sr),
+            ifelse(take, sd1, sd), take)
+end
+
+# one edge of the cell: its surface-layer averages (initial layer, then the
+# unrolled advance) and its weighted shear contribution
+@inline function osbl_edge_shear(J, acc, K, c, NEdges, InvAreaCell, SurfLayerDepth, edgesOnCell,
+                                 cellsOnCell, dcEdge, dvEdge, minLEB, maxLET, zInt, ssh, u, vt,
+                                 ::Val{N}, ::Val{U}) where {N, U}
+    DeltaVSq, EdgeWeightSum = acc
+    @inbounds if J <= NEdges
+        e = edgesOnCell[J, c]
+        kemin = minLEB[e]; kemax = maxLET[e]
+        if kemax >= kemin && kemin >= 1 && kemin <= N
+            wt = 0.25 * dcEdge[e] * dvEdge[e] * InvAreaCell
+            jc = cellsOnCell[J, c]
+            KEMin = Int(minLEB[e])
+            KEMax = Int(maxLET[e])
+            KIntE0 = min(KEMin + 1, N + 1)
+            ZEdgeTop = 0.5 * (zInt[KEMin, c] + zInt[KEMin, jc])
+            ZEdgeBot = 0.5 * (zInt[KIntE0, c] + zInt[KIntE0, jc])
+            Thick0 = abs(ZEdgeBot - ZEdgeTop)
+            KE0 = min(KEMin, N)
+            SshEdge = 0.5 * (ssh[c] + ssh[jc])
+            _, st, su, sv, _ = maybe_static_reduce(osbl_edge_step,
+                                                   (KEMin, Thick0, u[KE0, e] * Thick0,
+                                                    vt[KE0, e] * Thick0, true),
+                                                   Val(N), Val(U), K, c, jc, e, KEMin, KEMax,
+                                                   SshEdge, SurfLayerDepth, zInt, u, vt)
+            KE = min(max(K, KEMin), KEMax)
+            InvThickE = 1.0 / st
+            UnAvg = su * InvThickE
+            VtAvg = sv * InvThickE
+            DUn = u[KE, e] - UnAvg
+            DVt = vt[KE, e] - VtAvg
+            EdgeShear = DUn * DUn + DVt * DVt
+            DeltaVSq += wt * EdgeShear
+            EdgeWeightSum += wt
+        end
+    end
+    return (DeltaVSq, EdgeWeightSum)
+end
+
+@inline function osbl_edge_step(j, acc, K, c, jc, e, KEMin, KEMax, SshEdge, SurfLayerDepth,
+                                zInt, u, vt)
+    # (select form as in `osbl_cell_step`)
+    ks, st, su, sv, going = acc
+    # Omega PR #705 (b1cdb58924): the edge surface-layer average stops at the edge
+    # bottom (KEdgeMax = min(K, KEMax)), so it never reads ZInterface below the
+    # shallower cell's floor
+    KEdgeMax = min(K, KEMax)
+    @inbounds begin
+        take = going && ks < KEdgeMax &&
+               (SshEdge - 0.5 * (zInt[ks+1, c] + zInt[ks+1, jc])) < SurfLayerDepth
+        k1 = min(ks + 1, K)
+        KE = min(max(k1, KEMin), KEMax)
+        ZEdgeTop = 0.5 * (zInt[k1, c] + zInt[k1, jc])
+        ZEdgeBot = 0.5 * (zInt[k1+1, c] + zInt[k1+1, jc])
+        DZ = abs(ZEdgeBot - ZEdgeTop)
+        st1 = st + DZ
+        su1 = su + u[KE, e] * DZ
+        sv1 = sv + vt[KE, e] * DZ
+    end
+    return (ifelse(take, ks + 1, ks), ifelse(take, st1, st), ifelse(take, su1, su),
+            ifelse(take, sv1, sv), take)
+end
+
+# first layer whose bulk Richardson number exceeds the critical value (0: none)
+@inline function osbl_cross_term(K, KCross, c, KMin, KMax, Ssh, RiCritical, zInt, riBulk)
+    @inbounds if KCross == 0 && K >= KMin && K <= KMax &&
+                 !((Ssh - zInt[K+1, c]) < NumericalTolerance) && riBulk[K+1, c] > RiCritical
+        KCross = K
+    end
+    return KCross
+end
+
+# below the crossing the former kernel had stopped: its diagnostics keep the
+# initial zeros
+@inline function osbl_clear_below!(K, _, c, KCross, KMax, riBulk, riShear, vt2, bJump)
+    @inbounds if K > KCross && K <= KMax
+        riBulk[K+1, c] = 0.0
+        riShear[K+1, c] = 0.0
+        vt2[K+1, c] = 0.0
+        bJump[K+1, c] = 0.0
+    end
+    return nothing
+end
+
+@kernel function osbl_search_kernel!(osbl, osblIdx, riBulk, riShear, vt2, bJump,
+                                     iceFrac, zInt, zMid, ssh, minLC, maxLC, P,
+                                     ::Val{N}, ::Val{Full}, ::Val{U},
+                                     ::Val{Tol}=Val(0.0)) where {N, Full, U, Tol}
+    c = @index(Global, Linear)
+    @inbounds begin
         KMin = Int(minLC[c])
         KMax = Int(maxLC[c])
         if !(KMin < 1 || KMin > N || KMax < KMin)
@@ -312,170 +526,13 @@ end
             IceFrac = iceFrac[c]
             Ssh = ssh[c]
             OBLDepth = Ssh - zInt[KIntDeep, c]
-            KCross = 0                                   # Omega -1: no crossing
             RiCritical = P[1]
-            SLE = P[2]
-            RiScaling = 1.0 - 0.5 * SLE
-            BuoyFluxEff = BuoyFlux * lfac[c]
-            CSUnres = 24.0 * sqrt(17.0)
-            VtCoef = sqrt(0.2 / _fmax(NumericalTolerance, CSUnres * SLE)) / (VonKar * VonKar)
-
-            NEdges = nEdgesOnCell[c]
-            InvAreaCell = 1.0 / areaCell[c]
-            valid = ntuple(_ -> false, Val(ME))
-            wts = ntuple(_ -> 0.0, Val(ME))
-            for J in 1:ME
-                if J <= NEdges
-                    e = edgesOnCell[J, c]
-                    kemin = minLEB[e]; kemax = maxLET[e]
-                    v = kemax >= kemin && kemin >= 1 && kemin <= N
-                    valid = _tset(valid, v, J)
-                    if v
-                        wts = _tset(wts, 0.25 * dcEdge[e] * dvEdge[e] * InvAreaCell, J)
-                    end
-                end
+            KCross = maybe_static_reduce(osbl_cross_term, 0, Val(N), Val(U), c, KMin, KMax, Ssh,
+                                         RiCritical, zInt, riBulk)
+            if !Full && KCross > 0
+                maybe_static_reduce(osbl_clear_below!, nothing, Val(N), Val(U), c, KCross, KMax,
+                                    riBulk, riShear, vt2, bJump)
             end
-
-            # cell surface-layer density average
-            KSurfaceAvg = KMin
-            ThickTop = abs(zInt[KMin+1, c] - zInt[KMin, c])
-            SumThickness = ThickTop
-            SumRho = rho[KMin, c] * SumThickness
-            # TopFix == 2 (Omega issue draft 03, anomaly form): surface-layer density
-            # accumulated as an anomaly from the top value, so the top-level jump is 0
-            RhoTop = rho[KMin, c]
-            SumDRho = 0.0
-
-            # per-edge surface-layer velocity averages
-            KSurfE = ntuple(_ -> 0, Val(ME))
-            SumThickE = ntuple(_ -> 0.0, Val(ME))
-            SumUnE = ntuple(_ -> 0.0, Val(ME))
-            SumVtE = ntuple(_ -> 0.0, Val(ME))
-            for J in 1:ME
-                if J <= NEdges && valid[J]
-                    e = edgesOnCell[J, c]
-                    jc = cellsOnCell[J, c]
-                    KEMin = Int(minLEB[e])
-                    KIntE0 = min(KEMin + 1, N + 1)
-                    ZEdgeTop = 0.5 * (zInt[KEMin, c] + zInt[KEMin, jc])
-                    ZEdgeBot = 0.5 * (zInt[KIntE0, c] + zInt[KIntE0, jc])
-                    Thick0 = abs(ZEdgeBot - ZEdgeTop)
-                    KE0 = min(KEMin, N)
-                    KSurfE = _tset(KSurfE, KEMin, J)
-                    SumThickE = _tset(SumThickE, Thick0, J)
-                    SumUnE = _tset(SumUnE, u[KE0, e] * Thick0, J)
-                    SumVtE = _tset(SumVtE, vt[KE0, e] * Thick0, J)
-                end
-            end
-
-            done = false
-            for K in 1:N
-                if K >= KMin && K <= KMax && !done
-                    KInt = K + 1
-                    ZDepth = Ssh - zInt[KInt, c]
-                    ZCenter = Ssh - zMid[K, c]
-                    if !(ZDepth < NumericalTolerance)
-                        SurfLayerDepth = SLE * ZDepth
-                        while KSurfaceAvg < K && (Ssh - zInt[KSurfaceAvg+1, c]) < SurfLayerDepth
-                            KSurfaceAvg += 1
-                            KSA = min(KSurfaceAvg, N)
-                            DZ = abs(zInt[KSurfaceAvg+1, c] - zInt[KSurfaceAvg, c])
-                            SumThickness += DZ
-                            SumRho += rho[KSA, c] * DZ
-                            if TopFix == 2
-                                SumDRho += (rho[KSA, c] - RhoTop) * DZ
-                            end
-                        end
-                        for J in 1:ME
-                            if J <= NEdges && valid[J]
-                                e = edgesOnCell[J, c]
-                                jc = cellsOnCell[J, c]
-                                KEMax = Int(maxLET[e])
-                                # Omega PR #705 (b1cdb58924): the edge surface-layer average
-                                # stops at the edge bottom (KEdgeMax = min(K, KEMax)), so it
-                                # never reads ZInterface below the shallower cell's floor
-                                KEdgeMax = min(K, KEMax)
-                                SshEdge = 0.5 * (ssh[c] + ssh[jc])
-                                ks = KSurfE[J]; st = SumThickE[J]; su = SumUnE[J]; sv = SumVtE[J]
-                                while ks < KEdgeMax &&
-                                      (SshEdge - 0.5 * (zInt[ks+1, c] + zInt[ks+1, jc])) < SurfLayerDepth
-                                    ks += 1
-                                    KE = min(max(ks, Int(minLEB[e])), KEMax)
-                                    ZEdgeTop = 0.5 * (zInt[ks, c] + zInt[ks, jc])
-                                    ZEdgeBot = 0.5 * (zInt[ks+1, c] + zInt[ks+1, jc])
-                                    DZ = abs(ZEdgeBot - ZEdgeTop)
-                                    st += DZ
-                                    su += u[KE, e] * DZ
-                                    sv += vt[KE, e] * DZ
-                                end
-                                KSurfE = _tset(KSurfE, ks, J)
-                                SumThickE = _tset(SumThickE, st, J)
-                                SumUnE = _tset(SumUnE, su, J)
-                                SumVtE = _tset(SumVtE, sv, J)
-                            end
-                        end
-
-                        InvSumThickness = 1.0 / SumThickness
-                        RhoAvgSurf = SumRho * InvSumThickness
-                        RhoK = rho[K, c]
-                        DeltaRho = RhoK - RhoAvgSurf
-                        if TopFix == 1 && K == KMin
-                            DeltaRho = 0.0                 # issue draft 03, form 1
-                        elseif TopFix == 2
-                            DeltaRho = (RhoK - RhoTop) - SumDRho * InvSumThickness
-                        end
-                        DeltaB = Gravity * DeltaRho / RhoSw
-                        bJump[KInt, c] = DeltaB
-
-                        DeltaVSq = 0.0
-                        EdgeWeightSum = 0.0
-                        for J in 1:ME
-                            if J <= NEdges && valid[J]
-                                e = edgesOnCell[J, c]
-                                KE = min(max(K, Int(minLEB[e])), Int(maxLET[e]))
-                                InvThickE = 1.0 / SumThickE[J]
-                                UnAvg = SumUnE[J] * InvThickE
-                                VtAvg = SumVtE[J] * InvThickE
-                                DUn = u[KE, e] - UnAvg
-                                DVt = vt[KE, e] - VtAvg
-                                EdgeShear = DUn * DUn + DVt * DVt
-                                DeltaVSq += wts[J] * EdgeShear
-                                EdgeWeightSum += wts[J]
-                            end
-                        end
-                        if EdgeWeightSum > 0.0
-                            DeltaVSq /= EdgeWeightSum
-                        end
-                        riShear[KInt, c] = DeltaVSq
-
-                        WTurb = 0.0
-                        if UStar > NumericalTolerance
-                            U3 = UStar * UStar * UStar
-                            Zeta = SLE * ZDepth * VonKar * BuoyFluxEff / _fmax(U3, Tiny)
-                            WTurb = VonKar * UStar * phi_inv_scalar(Zeta)
-                        elseif BuoyFluxEff < 0.0
-                            WS3 = -CMoS * SLE * ZDepth * VonKar * BuoyFluxEff
-                            WTurb = VonKar * libm_pow(_kmax(WS3, 0.0), 1.0 / 3.0)
-                        end
-
-                        NInt = sqrt(_kmax(0.0, bvf[KInt, c]))
-                        Cv = NInt < 0.002 ? (2.1 - 200.0 * NInt) : 1.7
-                        Vt2 = _fmax(MinUnresolvedShearSq,
-                                    Cv * VtCoef * ZCenter * NInt * WTurb / RiCritical)
-                        vt2[KInt, c] = Vt2
-                        VelScaleSq = DeltaVSq + Vt2
-                        RiBulk = RiScaling * DeltaB * ZCenter / VelScaleSq
-                        riBulk[KInt, c] = RiBulk
-                        if KCross == 0 && RiBulk > RiCritical
-                            KCross = K
-                            if !Full
-                                done = true
-                            end
-                        end
-                    end
-                end
-            end
-
             if KCross >= KMin
                 if KCross > KMin
                     KAbove = KCross - 1
@@ -551,20 +608,9 @@ end
     c = @index(Global, Linear)
     @inbounds begin
         nC = length(osbl)
-        AreaSum = 0.0
-        BLDSum = 0.0
-        EdgeCount = 0
-        for J in 1:ME
-            if J <= nEdgesOnCell[c]
-                nb = cellsOnCell[J, c]
-                if nb >= 1 && nb <= nC
-                    NbrArea = areaCell[nb]
-                    BLDSum += 2.0 * NbrArea * osbl[nb]
-                    AreaSum += 2.0 * NbrArea
-                    EdgeCount += 1
-                end
-            end
-        end
+        AreaSum, BLDSum, EdgeCount = static_reduce(osbl_smooth_term, (0.0, 0.0, 0), Val(ME), c,
+                                                   nC, nEdgesOnCell[c], cellsOnCell, areaCell,
+                                                   osbl)
         if EdgeCount > 0
             SelfArea = areaCell[c]
             BLDSum += osbl[c] * Float64(EdgeCount) * SelfArea
@@ -572,6 +618,20 @@ end
         end
         smooth[c] = AreaSum > 0.0 ? BLDSum / AreaSum : osbl[c]
     end
+end
+
+@inline function osbl_smooth_term(J, acc, c, nC, nE, cellsOnCell, areaCell, osbl)
+    AreaSum, BLDSum, EdgeCount = acc
+    @inbounds if J <= nE
+        nb = cellsOnCell[J, c]
+        if nb >= 1 && nb <= nC
+            NbrArea = areaCell[nb]
+            BLDSum += 2.0 * NbrArea * osbl[nb]
+            AreaSum += 2.0 * NbrArea
+            EdgeCount += 1
+        end
+    end
+    return (AreaSum, BLDSum, EdgeCount)
 end
 
 @kernel function osbl_commit_kernel!(osbl, osblIdx, smooth, zInt, zMid,
@@ -594,24 +654,19 @@ end
 # ---------------------------------------------------------------------------
 # Stage 2: mixing coefficients
 # ---------------------------------------------------------------------------
+# KPPCoeffsInit + KPPMixingCoeffs, one thread per (interface, cell): every
+# interface of the column is written by the profile (KPPCoeffsInit's values
+# are all overwritten); then the enhanced diffusion at the OSBL base, one
+# thread per cell (coeffs_enhance_kernel!)
 @kernel function coeffs_kernel!(diff, visc, nonLocal, wTurb, osbl, osblIdx,
                                 uStar, b0, lfac, intDiff,
                                 intVisc, zInt, zMid, ssh,
                                 minLC, maxLC, P, ::Val{N},
                                 ::Val{UseInt}, ::Val{Match}, ::Val{Enh}) where {N, UseInt, Match, Enh}
-    c = @index(Global, Linear)
+    K, c = @index(Global, NTuple)
     @inbounds begin
         KMin = Int(minLC[c]); KMax = Int(maxLC[c])
         if KMin >= 1 && KMin <= N && KMax >= KMin
-            # KPPCoeffsInit
-            for K in 1:N+1
-                if K >= KMin && K <= KMax + 1
-                    diff[K, c] = UseInt ? intDiff[K, c] : 0.0
-                    visc[K, c] = UseInt ? intVisc[K, c] : 0.0
-                    nonLocal[K, c] = 0.0
-                    wTurb[K, c] = 0.0
-                end
-            end
             # KPPMixingCoeffs
             SLE = P[2]
             NonLocalCs = nonlocal_cs(SLE)
@@ -621,34 +676,52 @@ end
             UStar = uStar[c]
             BuoyFlux = b0[c]
             BuoyFluxEff = BuoyFlux * lfac[c]
-            for K in 1:N+1
-                if K >= KMin && K <= KMax + 1
-                    ZDepth = Ssh - zInt[K, c]
-                    if ZDepth <= H && H > 0.0
-                        Sigma = -ZDepth / H
-                        Sigma = _fmax(-1.0, _fmin(0.0, Sigma))
-                        SigmaCoord = -Sigma
-                        SigmaLoc = _fmin(SLE, _fmax(0.0, SigmaCoord))
-                        WMTurb, WSTurb = turb_scales(UStar, BuoyFluxEff, H, SigmaLoc)
-                        MatchViscShape = Match ? match_shape(intVisc[KMatch, c], H, WMTurb) : 0.0
-                        MatchDiffShape = Match ? match_shape(intDiff[KMatch, c], H, WSTurb) : 0.0
-                        ShapeM = Match ? shape_matched(Sigma, MatchViscShape) : shape_simple(Sigma)
-                        visc[K, c] = H * WMTurb * ShapeM
-                        ShapeS = Match ? shape_matched(Sigma, MatchDiffShape) : shape_simple(Sigma)
-                        diff[K, c] = H * WSTurb * ShapeS
-                        wTurb[K, c] = WSTurb
-                        NonLocalShape = shape_simple(Sigma)
-                        nonLocal[K, c] = BuoyFlux <= 0.0 ? NonLocalCs * NonLocalShape : 0.0
-                    else
-                        diff[K, c] = UseInt ? intDiff[K, c] : 0.0
-                        visc[K, c] = UseInt ? intVisc[K, c] : 0.0
-                        nonLocal[K, c] = 0.0
-                        wTurb[K, c] = 0.0
-                    end
+            if K >= KMin && K <= KMax + 1
+                ZDepth = Ssh - zInt[K, c]
+                if ZDepth <= H && H > 0.0
+                    Sigma = -ZDepth / H
+                    Sigma = _fmax(-1.0, _fmin(0.0, Sigma))
+                    SigmaCoord = -Sigma
+                    SigmaLoc = _fmin(SLE, _fmax(0.0, SigmaCoord))
+                    WMTurb, WSTurb = turb_scales(UStar, BuoyFluxEff, H, SigmaLoc)
+                    MatchViscShape = Match ? match_shape(intVisc[KMatch, c], H, WMTurb) : 0.0
+                    MatchDiffShape = Match ? match_shape(intDiff[KMatch, c], H, WSTurb) : 0.0
+                    ShapeM = Match ? shape_matched(Sigma, MatchViscShape) : shape_simple(Sigma)
+                    visc[K, c] = H * WMTurb * ShapeM
+                    ShapeS = Match ? shape_matched(Sigma, MatchDiffShape) : shape_simple(Sigma)
+                    diff[K, c] = H * WSTurb * ShapeS
+                    wTurb[K, c] = WSTurb
+                    NonLocalShape = shape_simple(Sigma)
+                    nonLocal[K, c] = BuoyFlux <= 0.0 ? NonLocalCs * NonLocalShape : 0.0
+                else
+                    diff[K, c] = UseInt ? intDiff[K, c] : 0.0
+                    visc[K, c] = UseInt ? intVisc[K, c] : 0.0
+                    nonLocal[K, c] = 0.0
+                    wTurb[K, c] = 0.0
                 end
             end
+        end
+    end
+end
+
+@kernel function coeffs_enhance_kernel!(diff, visc, nonLocal, osbl, osblIdx,
+                                        uStar, b0, lfac, intDiff,
+                                        intVisc, zInt, zMid, ssh,
+                                        minLC, maxLC, P, ::Val{N},
+                                        ::Val{UseInt}, ::Val{Match}) where {N, UseInt, Match}
+    c = @index(Global, Linear)
+    @inbounds begin
+        KMin = Int(minLC[c]); KMax = Int(maxLC[c])
+        if KMin >= 1 && KMin <= N && KMax >= KMin
+            SLE = P[2]
+            H = osbl[c]
+            KMatch = min(KMax + 1, Int(osblIdx[c]) + 1)
+            Ssh = ssh[c]
+            UStar = uStar[c]
+            BuoyFlux = b0[c]
+            BuoyFluxEff = BuoyFlux * lfac[c]
             # enhanced diffusion at the OSBL base (Large et al. 1994, App. D)
-            if Enh && H > 0.0
+            if H > 0.0
                 KOBL = max(KMin, min(Int(osblIdx[c]), KMax))
                 ZMidOBL = Ssh - zMid[KOBL, c]
                 TargetOutsideOSBL = H >= ZMidOBL
@@ -724,13 +797,15 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
                      pen_sw::Bool=false, kRed=nothing, kBlue=nothing, swP=nothing,
                      nthreads=NTHREADS)
     backend = KA.get_backend(K.diff)
+    VU = Val(KA.isgpu(backend))   # unroll the OSBL loops on GPUs only (CPU adjoint compile time)
     N, nC = size(K.rho)
     nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge = mesh
     VN = Val(N); VME = Val(size(edgesOnCell, 1))
     # potential density: specific volume displaced to the surface pressure
-    ref_pressure_kernel!(backend, nthreads)(K.refP, sfcP, VN, ndrange=nC)
+    ref_pressure_kernel!(backend, column_wg(N))(K.refP, sfcP, VN, ndrange=(N, nC))
     compute_specvol!(K.svDisp, eos, Ct, Sa, K.refP, minLC, maxLC; nthreads)
-    pot_density_kernel!(backend, nthreads)(K.rho, K.svDisp, minLC, maxLC, VN, ndrange=nC)
+    pot_density_kernel!(backend, column_wg(N))(K.rho, K.svDisp, minLC, maxLC, VN,
+                                               ndrange=(N, nC))
     # surface forcing
     kpp_sfc_forcing_kernel!(backend, nthreads)(K.uStar, K.b0, stressZ, stressM, F, Ct, Sa,
                                                pMid, sv, eos_coeffs(eos, sv), minLC,
@@ -740,13 +815,15 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
     # stage 1
     langmuir_kernel!(backend, nthreads)(K.lfac, K.iceFrac, K.uStar, K.wind, P, Val(langmuir),
                                         ndrange=nC)
-    osbl_diag_init_kernel!(backend, nthreads)(K.riBulk, K.riShear, K.vt2, K.bJump, minLC, maxLC,
-                                              VN, ndrange=nC)
+    osbl_diag_init_kernel!(backend, column_wg(N + 1))(K.riBulk, K.riShear, K.vt2, K.bJump, minLC,
+                                                      maxLC, VN, ndrange=(N + 1, nC))
+    osbl_profile_kernel!(backend, column_wg(N))(K.riBulk, K.riShear, K.vt2, K.bJump, K.rho, u, vt,
+                                                K.uStar, K.b0, bvf, K.lfac, zInt, zMid, ssh, mesh,
+                                                minLC, maxLC, minLEB, maxLET, P, VN, VME, VU,
+                                                Val(top_fix), ndrange=(N, nC))
     osbl_search_kernel!(backend, nthreads)(K.osbl, K.osblIdx, K.riBulk, K.riShear, K.vt2, K.bJump,
-                                           K.rho, u, vt, K.uStar, K.b0, bvf, K.iceFrac, K.lfac,
-                                           zInt, zMid, ssh, mesh, minLC, maxLC,
-                                           minLEB, maxLET, P, VN, VME, Val(full_ri_profile),
-                                           Val(tie_tol), Val(top_fix), ndrange=nC)
+                                           K.iceFrac, zInt, zMid, ssh, minLC, maxLC, P, VN,
+                                           Val(full_ri_profile), VU, Val(tie_tol), ndrange=nC)
     if smoothing
         osbl_smooth_kernel!(backend, nthreads)(K.smooth, K.osbl, nEdgesOnCell, cellsOnCell,
                                                areaCell, VME, ndrange=nC)
@@ -754,10 +831,16 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
                                                minLC, maxLC, VN, Val(tie_tol), ndrange=nC)
     end
     # stage 2 (interior coefficients are used only by MatchBoth, as Omega)
-    coeffs_kernel!(backend, nthreads)(K.diff, K.visc, K.nonLocal, K.wTurb, K.osbl, K.osblIdx,
-                                      K.uStar, K.b0, K.lfac, intDiff, intVisc, zInt, zMid, ssh,
-                                      minLC, maxLC, P, VN, Val(match_both), Val(match_both),
-                                      Val(enhanced), ndrange=nC)
+    coeffs_kernel!(backend, column_wg(N + 1))(K.diff, K.visc, K.nonLocal, K.wTurb, K.osbl,
+                                              K.osblIdx, K.uStar, K.b0, K.lfac, intDiff, intVisc,
+                                              zInt, zMid, ssh, minLC, maxLC, P, VN,
+                                              Val(match_both), Val(match_both), Val(enhanced),
+                                              ndrange=(N + 1, nC))
+    enhanced &&
+        coeffs_enhance_kernel!(backend, nthreads)(K.diff, K.visc, K.nonLocal, K.osbl, K.osblIdx,
+                                                  K.uStar, K.b0, K.lfac, intDiff, intVisc, zInt,
+                                                  zMid, ssh, minLC, maxLC, P, VN,
+                                                  Val(match_both), Val(match_both), ndrange=nC)
     return nothing
 end
 
@@ -770,14 +853,14 @@ end
                                             maxLC, params, ::Val{N},
                                             ::Val{Shear}, ::Val{Conv},
                                             ::Val{Match}) where {N, Shear, Conv, Match}
-    c = @index(Global, Linear)
+    k, c = @index(Global, NTuple)
     @inbounds begin
         kmin = minLC[c]; kmax = maxLC[c]
         kbl = Int(osblIdx[c]) + 1
         backDiff = params[1]; backVisc = params[2]
         convDiff = params[3]; trigger = params[4]
         base = params[5]; ricrit = params[6]; ex = params[7]
-        for k in 1:N+1
+        begin
             if k >= kmin && k <= kmax + 1
                 d = backDiff
                 v = backVisc
@@ -841,11 +924,12 @@ function compute_vert_mix_kpp!(VertDiff, VertVisc, Ri, RiSmoothed, work, U, Vt, 
                                  maxLayerCell, params; nthreads)
         smooth_121!(RiSmoothed, Ri, work, minLayerCell, maxLayerCell, ri_smooth_loops; nthreads)
     end
-    vert_mix_coeff_kpp_kernel!(backend, nthreads)(VertDiff, VertVisc, intDiff, intVisc,
-                                                  RiSmoothed, BVF, kppDiff, kppVisc, osblIdx,
-                                                  minLayerCell, maxLayerCell, params, Val(N),
-                                                  Val(shear), Val(convective), Val(match_both);
-                                                  ndrange=nCells)
+    vert_mix_coeff_kpp_kernel!(backend, column_wg(N + 1))(VertDiff, VertVisc, intDiff, intVisc,
+                                                          RiSmoothed, BVF, kppDiff, kppVisc,
+                                                          osblIdx, minLayerCell, maxLayerCell,
+                                                          params, Val(N), Val(shear),
+                                                          Val(convective), Val(match_both);
+                                                          ndrange=(N + 1, nCells))
     return nothing
 end
 
@@ -854,21 +938,22 @@ end
 # ---------------------------------------------------------------------------
 @kernel function nonlocal_kernel!(tend, sfcTrFlux, nonLocal, minLC,
                                   maxLC, ::Val{NT}, ::Val{N}) where {NT, N}
-    c = @index(Global, Linear)
-    @inbounds for l in 1:NT
-        for k in 1:N
-            if k >= minLC[c] && k <= maxLC[c]
-                tend[l, k, c] += sfcTrFlux[l, c] * (nonLocal[k, c] - nonLocal[k+1, c])
-            end
-        end
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
+        static_foreach(nonlocal_tracer!, Val(NT), k, c, tend, sfcTrFlux, nonLocal)
     end
+end
+
+@inline function nonlocal_tracer!(l, k, c, tend, sfcTrFlux, nonLocal)
+    @inbounds tend[l, k, c] += sfcTrFlux[l, c] * (nonLocal[k, c] - nonLocal[k+1, c])
+    return nothing
 end
 
 "`tend[l,k,c] += SurfaceTracerFlux[l,c] * (G[k] - G[k+1])` (KPP non-local tracer flux)."
 function kpp_nonlocal_tendency!(tend, sfcTrFlux, nonLocal, minLC, maxLC; nthreads=NTHREADS)
     NT, N, nC = size(tend)
-    nonlocal_kernel!(KA.get_backend(tend), nthreads)(tend, sfcTrFlux, nonLocal, minLC, maxLC,
-                                                     Val(NT), Val(N), ndrange=nC)
+    nonlocal_kernel!(KA.get_backend(tend), column_wg(N))(tend, sfcTrFlux, nonLocal, minLC, maxLC,
+                                                         Val(NT), Val(N), ndrange=(N, nC))
     return tend
 end
 

@@ -98,8 +98,8 @@ const be = KA.CPU()
         base = 1e-6 .* randn(rng, N, nE); w = randn(rng, N, nE)
         adfd("ol_coriolis! wrt u", x -> begin
             out = zeros(N, nE)
-            UOL.ol_coriolis!(be, 64)(out, base, x, fE, E.nEdgesOnEdge, E.edgesOnEdge,
-                                     E.weightsOnEdge, a0.minLEB, a0.maxLET, VN, VMEE, ndrange=nE)
+            UOL.ol_coriolis!(be, UOL.column_wg(N))(out, base, x, fE, E.nEdgesOnEdge, E.edgesOnEdge,
+                                     E.weightsOnEdge, a0.minLEB, a0.maxLET, VN, VMEE, ndrange=(N, nE))
             wsum(w, out)
         end, u; rel=1e-2)   # linear in u: a large step keeps FD free of cancellation
     end
@@ -169,36 +169,35 @@ const be = KA.CPU()
         w1 = randn(rng, N + 1, nC)
         wv(x) = begin
             out = zeros(N + 1, nC)
-            UOL.ol_vert_pseudo_velocity!(be, 64)(out, x, fh, h, tg, C.nEdgesOnCell, C.edgesOnCell,
-                                                 C.edgeSignOnCell, E.dvEdge, C.areaCell, a0.maxLET,
-                                                 a0.minLC, a0.maxLC, dt, Val(1.0), VN, VME,
-                                                 ndrange=nC)
+            UOL.ol_vert_pseudo_velocity!(be, out, x, fh, h, tg, C.nEdgesOnCell, C.edgesOnCell,
+                                         C.edgeSignOnCell, E.dvEdge, C.areaCell, a0.maxLET,
+                                         a0.minLC, a0.maxLC, dt, Val(1.0), VN, VME)
             wsum(w1, out)
         end
         adfd("ol_vert_pseudo_velocity! wrt velocity", wv, u; rel=1e-2)   # linear in u
         ww = 1e-4 .* randn(rng, N + 1, nC); wt = randn(rng, N, nC)
         th(x) = begin
             out = zeros(N, nC)
-            UOL.ol_thickness_tendency!(be, 64)(out, fh, u, x, C.nEdgesOnCell, C.edgesOnCell,
+            UOL.ol_thickness_tendency!(be, UOL.column_wg(N))(out, fh, u, x, C.nEdgesOnCell, C.edgesOnCell,
                                                C.edgeSignOnCell, E.dvEdge, C.areaCell, a0.minLEB,
                                                a0.maxLET, a0.minLC, a0.maxLC, VN, VME, Val(true),
-                                               Val(true), ndrange=nC)
+                                               Val(true), ndrange=(N, nC))
             wsum(wt, out)
         end
         adfd("ol_thickness_tendency! wrt vertical velocity", th, ww)
         we = randn(rng, N, nE)
         va(x) = begin
             out = zeros(N, nE)
-            UOL.ol_velocity_vadv!(be, 64)(out, x, fh, ww, E.cellsOnEdge, a0.minLEB, a0.maxLET, VN,
-                                          ndrange=nE)
+            UOL.ol_velocity_vadv!(be, UOL.column_wg(N))(out, x, fh, ww, E.cellsOnEdge, a0.minLEB, a0.maxLET, VN,
+                                          ndrange=(N, nE))
             wsum(we, out)
         end
         adfd("ol_velocity_vadv! wrt velocity", va, u)
         pv(x) = begin
             out = zeros(N, nC)
-            UOL.ol_prov_thickness!(be, 64)(out, h, fh, x, C.nEdgesOnCell, C.edgesOnCell,
+            UOL.ol_prov_thickness!(be, UOL.column_wg(N))(out, h, fh, x, C.nEdgesOnCell, C.edgesOnCell,
                                            C.edgeSignOnCell, E.dvEdge, C.areaCell, a0.minLEB,
-                                           a0.maxLET, a0.minLC, a0.maxLC, dt, VN, VME, ndrange=nC)
+                                           a0.maxLET, a0.minLC, a0.maxLC, dt, VN, VME, ndrange=(N, nC))
             wsum(wt, out)
         end
         adfd("ol_prov_thickness! wrt transport velocity", pv, u; rel=1e-2)   # linear in u
@@ -221,9 +220,9 @@ const be = KA.CPU()
         wk = randn(rng, N, nC)
         ke(x) = begin
             out = zeros(N, nC)
-            UOL.ol_ke_cell!(be, 64)(out, x, C.nEdgesOnCell, C.edgesOnCell, E.dvEdge, E.dcEdge,
+            UOL.ol_ke_cell!(be, UOL.column_wg(N))(out, x, C.nEdgesOnCell, C.edgesOnCell, E.dvEdge, E.dcEdge,
                                     C.areaCell, a0.minLC, a0.maxLC, a0.minLEB, a0.maxLET, VN, VME,
-                                    ndrange=nC)
+                                    ndrange=(N, nC))
             wsum(wk, out)
         end
         adfd("ol_ke_cell! wrt velocity", ke, u)
@@ -235,8 +234,8 @@ const be = KA.CPU()
         for final in (true, false)
             up(x) = begin
                 out = zeros(2, N, nC)
-                UOL.ol_update_tracers!(be, 64)(out, tr, h, hn, x, ht, dt, a0.minLC, a0.maxLC,
-                                               Val(final), Val(2), VN, ndrange=nC)
+                UOL.ol_update_tracers!(be, UOL.column_wg(N))(out, tr, h, hn, x, ht, dt, a0.minLC, a0.maxLC,
+                                               Val(final), Val(2), VN, ndrange=(N, nC))
                 wsum(wtr, out)
             end
             adfd("ol_update_tracers! (final=$final) wrt tracer tendency", up, tt)
@@ -244,8 +243,8 @@ const be = KA.CPU()
         wt = randn(rng, N, nC)
         uh(x) = begin
             out = zeros(N, nC)
-            UOL.ol_update_thickness!(be, 64)(out, h, x, dt, a0.minLC, a0.maxLC, Val(0.5), VN,
-                                             ndrange=nC)
+            UOL.ol_update_thickness!(be, UOL.column_wg(N))(out, h, x, dt, a0.minLC, a0.maxLC, Val(0.5), VN,
+                                             ndrange=(N, nC))
             wsum(wt, out)
         end
         adfd("ol_update_thickness! wrt tendency", uh, ht)

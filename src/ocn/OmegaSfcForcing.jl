@@ -28,6 +28,7 @@ module OmegaSfcForcing
 using KernelAbstractions
 const KA = KernelAbstractions
 using ..OmegaConstants
+import ..column_wg
 
 export NSFLUX, SFLUX_NAMES, sfc_thickness_forcing!, sfc_tracer_forcing!,
        penetrating_shortwave!, ct_freezing, sfc_shortwave_transmission,
@@ -249,27 +250,26 @@ end
                            P[4] * exp(-kb * Depth))
 end
 
+# one thread per (layer, cell): the flux at the layer top is recomputed (same
+# expression as the bottom flux of the layer above, so the same bits)
 @kernel function penetrating_sw_kernel!(tend, zInt, F, kRed,
                                         kBlue, P, minLC, maxLC, sfcTrFlux,
                                         ::Val{IT}, ::Val{N}, ::Val{KF}) where {IT, N, KF}
-    c = @index(Global, Linear)
+    k, c = @index(Global, NTuple)
     @inbounds begin
         kt = minLC[c]; kb = maxLC[c]
-        if kt <= kb
+        if kt <= kb && k >= kt && k <= kb
             Kr = kRed[c]; Kb = kBlue[c]
             Zs = zInt[kt, c]
-            ftop = F[IFX_SW, c]                    # FluxAtInterface(KTop) = SurfaceFlux
-            for k in 1:N
-                if k >= kt && k <= kb
-                    # FluxAtInterface(KBot + 1) = 0
-                    fbot = k == kb ? 0.0 : sw_flux_at(F, c, zInt, k + 1, Zs, Kr, Kb, P)
-                    tend[IT, k, c] += (ftop - fbot) * HFluxFac
-                    ftop = fbot
-                end
-            end
-            if KF
+            # FluxAtInterface(KTop) = SurfaceFlux
+            ftop = k == kt ? F[IFX_SW, c] : sw_flux_at(F, c, zInt, k, Zs, Kr, Kb, P)
+            # FluxAtInterface(KBot + 1) = 0
+            fbot = k == kb ? 0.0 : sw_flux_at(F, c, zInt, k + 1, Zs, Kr, Kb, P)
+            tend[IT, k, c] += (ftop - fbot) * HFluxFac
+            if KF && k == kt
                 # Omega develop (#704, #747): the shortwave absorbed above
                 # SurfaceBuoyancyDepth (P[5]) joins the KPP non-local temperature flux
+                # (one thread per cell: the top layer's)
                 ColumnDepth = abs(zInt[kb+1, c] - Zs)
                 Transmission = sfc_shortwave_transmission_below_depth(P[5], ColumnDepth, P[1], P[2],
                                                                       P[3], Kr, P[4], Kb)
@@ -292,10 +292,10 @@ extinction coefficients (`ExtinctionCoeffRedCell`, `ExtinctionCoeffBlueCell`).
 function penetrating_shortwave!(tend, zInt, F, kRed, kBlue, P, minLC, maxLC; iTemp::Int,
                                 sfcTrFlux=nothing, nthreads=NTHREADS)
     N = size(tend, 2)
-    penetrating_sw_kernel!(KA.get_backend(tend), nthreads)(tend, zInt, F, kRed, kBlue, P, minLC,
-                                                           maxLC, sfcTrFlux, Val(iTemp), Val(N),
-                                                           Val(sfcTrFlux !== nothing),
-                                                           ndrange=size(tend, 3))
+    penetrating_sw_kernel!(KA.get_backend(tend), column_wg(N))(tend, zInt, F, kRed, kBlue, P,
+                                                               minLC, maxLC, sfcTrFlux, Val(iTemp),
+                                                               Val(N), Val(sfcTrFlux !== nothing),
+                                                               ndrange=(N, size(tend, 3)))
     return tend
 end
 

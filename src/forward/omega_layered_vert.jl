@@ -12,62 +12,76 @@
 # difference as Omega does (work + (rBot - rTop)). Interfaces outside
 # [KMin + 1, KMax] carry no flux.
 
+# olv_vert_flux! and olv_vert_std_tend! run one thread per (interface|level,
+# column) (`ndrange = (N + 1, nC)` and `(N, nC)`, workgroups `column_wg`),
+# tracer loops unrolled on GPUs (maybe_static_foreach); olv_vert_fct_tend! keeps one thread
+# per column.
+
 @kernel function olv_vert_flux!(flx, lo, tr, h, w, coef3rd,
                                 minLC, maxLC, ::Val{NT}, ::Val{NV}, ::Val{O},
                                 ::Val{FCT}) where {NT, NV, O, FCT}
-    c = @index(Global, Linear)
+    k, c = @index(Global, NTuple)
     @inbounds begin
-        c3 = coef3rd[1]
         kmin = minLC[c]; kmax = maxLC[c]
-        for l in 1:NT
-            flx[l, 1, c] = 0.0
-            lo[l, 1, c] = 0.0
-        end
-        for k in 2:NV + 1
-            if k >= kmin + 1 && k <= kmax
-                wk = w[k, c]
-                invSum = 1.0 / (h[k - 1, c] + h[k, c])
-                wK = h[k - 1, c] * invSum
-                wKm1 = h[k, c] * invSum
-                for l in 1:NT
-                    f = 0.0
-                    if O == 2 || k == kmin + 1 || k == kmax
-                        f = wk * (wK * tr[l, k, c] + wKm1 * tr[l, k - 1, c])
-                    elseif O == 3
-                        f = (wk * (7.0 * (tr[l, k, c] + tr[l, k - 1, c]) -
-                                   (tr[l, k + 1, c] + tr[l, k - 2, c])) -
-                             c3 * abs(wk) * ((tr[l, k + 1, c] - tr[l, k - 2, c]) -
-                                             3.0 * (tr[l, k, c] - tr[l, k - 1, c]))) / 12.0
-                    else
-                        f = wk * (7.0 * (tr[l, k, c] + tr[l, k - 1, c]) -
-                                  (tr[l, k + 1, c] + tr[l, k - 2, c])) / 12.0
-                    end
-                    if FCT
-                        low = min(0.0, wk) * tr[l, k - 1, c] + max(0.0, wk) * tr[l, k, c]
-                        lo[l, k, c] = low
-                        flx[l, k, c] = f - low
-                    else
-                        flx[l, k, c] = f
-                    end
-                end
-            else
-                for l in 1:NT
-                    flx[l, k, c] = 0.0
-                    lo[l, k, c] = 0.0
-                end
-            end
+        if k >= 2 && k >= kmin + 1 && k <= kmax
+            wk = w[k, c]
+            invSum = 1.0 / (h[k - 1, c] + h[k, c])
+            wK = h[k - 1, c] * invSum
+            wKm1 = h[k, c] * invSum
+            maybe_static_foreach(olv_vert_flux_tracer!, Val(NT), unroll_on(tr), k, c, flx, lo, tr,
+                                 wk, wK, wKm1,
+                                 coef3rd[1], kmin, kmax, Val(O), Val(FCT))
+        else
+            maybe_static_foreach(olv_zero_tracer!, Val(NT), unroll_on(tr), k, c, flx, lo)
         end
     end
 end
 
-@kernel function olv_vert_std_tend!(tend, flx, minLC, maxLC,
-                                    ::Val{NT}, ::Val{NV}) where {NT, NV}
-    c = @index(Global, Linear)
-    @inbounds for k in 1:NV, l in 1:NT
-        if k >= minLC[c] && k <= maxLC[c]
-            tend[l, k, c] += flx[l, k + 1, c] - flx[l, k, c]
+@inline function olv_zero_tracer!(l, k, c, flx, lo)
+    @inbounds begin
+        flx[l, k, c] = 0.0
+        lo[l, k, c] = 0.0
+    end
+    return nothing
+end
+
+@inline function olv_vert_flux_tracer!(l, k, c, flx, lo, tr, wk, wK, wKm1, c3, kmin, kmax,
+                                       ::Val{O}, ::Val{FCT}) where {O, FCT}
+    @inbounds begin
+        f = 0.0
+        if O == 2 || k == kmin + 1 || k == kmax
+            f = wk * (wK * tr[l, k, c] + wKm1 * tr[l, k - 1, c])
+        elseif O == 3
+            f = (wk * (7.0 * (tr[l, k, c] + tr[l, k - 1, c]) -
+                       (tr[l, k + 1, c] + tr[l, k - 2, c])) -
+                 c3 * abs(wk) * ((tr[l, k + 1, c] - tr[l, k - 2, c]) -
+                                 3.0 * (tr[l, k, c] - tr[l, k - 1, c]))) / 12.0
+        else
+            f = wk * (7.0 * (tr[l, k, c] + tr[l, k - 1, c]) -
+                      (tr[l, k + 1, c] + tr[l, k - 2, c])) / 12.0
+        end
+        if FCT
+            low = min(0.0, wk) * tr[l, k - 1, c] + max(0.0, wk) * tr[l, k, c]
+            lo[l, k, c] = low
+            flx[l, k, c] = f - low
+        else
+            flx[l, k, c] = f
         end
     end
+    return nothing
+end
+
+@kernel function olv_vert_std_tend!(tend, flx, minLC, maxLC,
+                                    ::Val{NT}, ::Val{NV}) where {NT, NV}
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
+        maybe_static_foreach(olv_vert_std_tend_tracer!, Val(NT), unroll_on(flx), k, c, tend, flx)
+    end
+end
+
+@inline function olv_vert_std_tend_tracer!(l, k, c, tend, flx)
+    @inbounds tend[l, k, c] += flx[l, k + 1, c] - flx[l, k, c]
+    return nothing
 end
 
 @kernel function olv_vert_fct_tend!(tend, flxIn, flxOut, work, tr, hProv,

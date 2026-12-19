@@ -52,7 +52,8 @@ For kernels where the unrolled form is needed on GPUs (Enzyme's malloc'd loop
 cache) but costs time in the CPU adjoint; pass `Val(KernelAbstractions.isgpu(backend))`.
 Both forms perform the same operations in the same order.
 """
-@inline maybe_static_reduce(f::F, init, ::Val{N}, ::Val{true}, args::Vararg{Any, M}) where {F, N, M} =
+@inline maybe_static_reduce(f::F, init, ::Val{N}, ::Val{true}, args::Vararg{Any, M}) where {F, N,
+                            M} =
     static_reduce(f, init, Val(N), args...)
 @inline function maybe_static_reduce(f::F, init, ::Val{N}, ::Val{false},
                                      args::Vararg{Any, M}) where {F, N, M}
@@ -62,6 +63,45 @@ Both forms perform the same operations in the same order.
     end
     return acc
 end
+
+"""
+    maybe_static_foreach(f, Val(N), Val(unroll), args...)
+
+`static_foreach(f, Val(N), args...)` when `unroll` is `true`, otherwise an
+ordinary loop calling `f(i, args...)` for `i = 1:N` (see
+[`maybe_static_reduce`](@ref)).
+"""
+@inline maybe_static_foreach(f::F, ::Val{N}, ::Val{true}, args::Vararg{Any, M}) where {F, N, M} =
+    static_foreach(f, Val(N), args...)
+@inline function maybe_static_foreach(f::F, ::Val{N}, ::Val{false},
+                                      args::Vararg{Any, M}) where {F, N, M}
+    for i in 1:N
+        f(i, args...)
+    end
+    return nothing
+end
+
+"""
+    unroll_on(x) -> Val(true) | Val(false)
+
+`Val(false)` for a host `Array` (or a view of one), else `Val(true)`: inside a kernel, whether the
+loops of [`maybe_static_reduce`](@ref) / [`maybe_static_foreach`](@ref) are
+unrolled (device arrays: GPU) or kept as loops (CPU, where the unrolled form
+makes Enzyme's reverse kernels slower). Decided at compile time from the
+argument's type, so the kernels need no extra argument.
+"""
+@inline unroll_on(::Array) = Val(false)
+@inline unroll_on(x::SubArray) = unroll_on(parent(x))   # views of host arrays: CPU
+@inline unroll_on(::Any) = Val(true)
+
+"""
+    column_wg(n) -> (n, m)
+
+Workgroup shape of a one-thread-per-(level, column) launch over an `(n, nColumns)`
+range (the level index fastest, as in the `(nLevels, nColumns)` field layout):
+`n` levels times `m = max(1, 256 ÷ n)` columns per workgroup.
+"""
+column_wg(n::Integer) = (Int(n), max(1, 256 ÷ Int(n)))
 
 @doc raw"""
     DivergenceOnCell()

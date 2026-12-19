@@ -34,6 +34,7 @@ module OmegaEos
 using KernelAbstractions
 const KA = KernelAbstractions
 using ..OmegaConstants
+import ..column_wg
 
 export AbstractEos, LinearEos, Teos10Eos, ConstantEos,
        specvol_linear, specvol_teos10, specvol_teos10_and_derivs,
@@ -438,18 +439,16 @@ end
 @kernel function specvol_kernel!(SpecVol, Ct, Sa, P, coeffs,
                                  minLayerCell, maxLayerCell,
                                  ::Val{N}, code, ::Val{KDisp}) where {N, KDisp}
-    iCell = @index(Global, Linear)
+    k, iCell = @index(Global, NTuple)
     @inbounds begin
         kmin = minLayerCell[iCell]
         kmax = maxLayerCell[iCell]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                # Teos10Eos::operator(): pressure taken from layer
-                # clamp(k+KDisp, kmin, kmax); linear/constant ignore pressure
-                kp = min(max(k + KDisp, kmin), kmax)
-                SpecVol[k, iCell] = point_specvol(code, Ct[k, iCell], Sa[k, iCell],
-                                                  P[kp, iCell], coeffs)
-            end
+        if k >= kmin && k <= kmax
+            # Teos10Eos::operator(): pressure taken from layer
+            # clamp(k+KDisp, kmin, kmax); linear/constant ignore pressure
+            kp = min(max(k + KDisp, kmin), kmax)
+            SpecVol[k, iCell] = point_specvol(code, Ct[k, iCell], Sa[k, iCell],
+                                              P[kp, iCell], coeffs)
         end
     end
 end
@@ -466,9 +465,9 @@ function compute_specvol!(SpecVol, eos::AbstractEos, Ct, Sa, P, minLayerCell, ma
                           kdisp::Int=0, nthreads=NTHREADS)
     backend = KA.get_backend(SpecVol)
     N, nCells = size(SpecVol)
-    specvol_kernel!(backend, nthreads)(SpecVol, Ct, Sa, P, eos_coeffs(eos, SpecVol),
-                                       minLayerCell, maxLayerCell, Val(N), eos_code(eos),
-                                       Val(kdisp); ndrange=nCells)
+    specvol_kernel!(backend, column_wg(N))(SpecVol, Ct, Sa, P, eos_coeffs(eos, SpecVol),
+                                           minLayerCell, maxLayerCell, Val(N), eos_code(eos),
+                                           Val(kdisp); ndrange=(N, nCells))
     return SpecVol
 end
 
@@ -476,20 +475,14 @@ end
                                         Ct, Sa, P, coeffs,
                                         minLayerCell, maxLayerCell,
                                         ::Val{N}, code) where {N}
-    iCell = @index(Global, Linear)
-    @inbounds begin
-        kmin = minLayerCell[iCell]
-        kmax = maxLayerCell[iCell]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                sv, dT, dS, dP = point_specvol_and_derivs(code, Ct[k, iCell], Sa[k, iCell],
-                                                          P[k, iCell], coeffs)
-                SpecVol[k, iCell]    = sv
-                SpecVolDCt[k, iCell] = dT
-                SpecVolDSa[k, iCell] = dS
-                SpecVolDP[k, iCell]  = dP
-            end
-        end
+    k, iCell = @index(Global, NTuple)
+    @inbounds if k >= minLayerCell[iCell] && k <= maxLayerCell[iCell]
+        sv, dT, dS, dP = point_specvol_and_derivs(code, Ct[k, iCell], Sa[k, iCell],
+                                                  P[k, iCell], coeffs)
+        SpecVol[k, iCell]    = sv
+        SpecVolDCt[k, iCell] = dT
+        SpecVolDSa[k, iCell] = dS
+        SpecVolDP[k, iCell]  = dP
     end
 end
 
@@ -505,39 +498,36 @@ function compute_specvol_and_derivs!(SpecVol, SpecVolDCt, SpecVolDSa, SpecVolDP,
                                      nthreads=NTHREADS)
     backend = KA.get_backend(SpecVol)
     N, nCells = size(SpecVol)
-    specvol_derivs_kernel!(backend, nthreads)(SpecVol, SpecVolDCt, SpecVolDSa, SpecVolDP,
-                                              Ct, Sa, P, eos_coeffs(eos, SpecVol),
-                                              minLayerCell, maxLayerCell, Val(N),
-                                              eos_code(eos); ndrange=nCells)
+    specvol_derivs_kernel!(backend, column_wg(N))(SpecVol, SpecVolDCt, SpecVolDSa, SpecVolDP,
+                                                  Ct, Sa, P, eos_coeffs(eos, SpecVol),
+                                                  minLayerCell, maxLayerCell, Val(N),
+                                                  eos_code(eos); ndrange=(N, nCells))
     return nothing
 end
 
 @kernel function bvf_teos10_kernel!(BVF, Ct, Sa, P, SpecVol,
                                     minLayerCell, maxLayerCell,
                                     ::Val{N}) where {N}
-    iCell = @index(Global, Linear)
+    k, iCell = @index(Global, NTuple)
     @inbounds begin
         kmin = minLayerCell[iCell]
         kmax = maxLayerCell[iCell]
-        # interior interfaces k = kmin+1 .. kmax (top of layer k)
-        for k in 2:N
-            if k >= kmin + 1 && k <= kmax
-                CtInt = 0.5 * (Ct[k, iCell] + Ct[k-1, iCell])
-                SaInt = 0.5 * (Sa[k, iCell] + Sa[k-1, iCell])
-                PInt  = 0.5 * (P[k, iCell] + P[k-1, iCell])
-                SpInt = 0.5 * (SpecVol[k, iCell] + SpecVol[k-1, iCell])
-                AlphaInt = teos10_alpha(SaInt, CtInt, PInt * Pa2Db, SpInt)
-                BetaInt  = teos10_beta(SaInt, CtInt, PInt * Pa2Db, SpInt)
-                DSa = Sa[k, iCell] - Sa[k-1, iCell]
-                DCt = Ct[k, iCell] - Ct[k-1, iCell]
-                DP  = P[k, iCell] - P[k-1, iCell]
-                BVF[k, iCell] = Gravity * Gravity * (BetaInt * DSa - AlphaInt * DCt) /
-                                (SpInt * DP)
-            end
-        end
-        if kmax >= kmin + 1
-            BVF[kmin, iCell]     = BVF[kmin+1, iCell]
-            BVF[kmax+1, iCell]   = BVF[kmax, iCell]
+        # interior interfaces k = kmin+1 .. kmax (top of layer k); the interfaces
+        # next to the top and bottom also write their copy to kmin / kmax+1
+        if k >= 2 && k >= kmin + 1 && k <= kmax
+            CtInt = 0.5 * (Ct[k, iCell] + Ct[k-1, iCell])
+            SaInt = 0.5 * (Sa[k, iCell] + Sa[k-1, iCell])
+            PInt  = 0.5 * (P[k, iCell] + P[k-1, iCell])
+            SpInt = 0.5 * (SpecVol[k, iCell] + SpecVol[k-1, iCell])
+            AlphaInt = teos10_alpha(SaInt, CtInt, PInt * Pa2Db, SpInt)
+            BetaInt  = teos10_beta(SaInt, CtInt, PInt * Pa2Db, SpInt)
+            DSa = Sa[k, iCell] - Sa[k-1, iCell]
+            DCt = Ct[k, iCell] - Ct[k-1, iCell]
+            DP  = P[k, iCell] - P[k-1, iCell]
+            b = Gravity * Gravity * (BetaInt * DSa - AlphaInt * DCt) / (SpInt * DP)
+            BVF[k, iCell] = b
+            k == kmin + 1 && (BVF[kmin, iCell] = b)
+            k == kmax && (BVF[kmax+1, iCell] = b)
         end
     end
 end
@@ -545,20 +535,17 @@ end
 @kernel function bvf_linear_kernel!(BVF, SpecVol, GeomZMid,
                                     minLayerCell, maxLayerCell,
                                     ::Val{N}) where {N}
-    iCell = @index(Global, Linear)
+    k, iCell = @index(Global, NTuple)
     @inbounds begin
         kmin = minLayerCell[iCell]
         kmax = maxLayerCell[iCell]
-        for k in 2:N
-            if k >= kmin + 1 && k <= kmax
-                BVF[k, iCell] = -(Gravity / RhoSw) *
-                                ((1.0 / SpecVol[k-1, iCell]) - (1.0 / SpecVol[k, iCell])) /
-                                (GeomZMid[k-1, iCell] - GeomZMid[k, iCell])
-            end
-        end
-        if kmax >= kmin + 1
-            BVF[kmin, iCell]   = BVF[kmin+1, iCell]
-            BVF[kmax+1, iCell] = BVF[kmax, iCell]
+        if k >= 2 && k >= kmin + 1 && k <= kmax
+            b = -(Gravity / RhoSw) *
+                ((1.0 / SpecVol[k-1, iCell]) - (1.0 / SpecVol[k, iCell])) /
+                (GeomZMid[k-1, iCell] - GeomZMid[k, iCell])
+            BVF[k, iCell] = b
+            k == kmin + 1 && (BVF[kmin, iCell] = b)
+            k == kmax && (BVF[kmax+1, iCell] = b)
         end
     end
 end
@@ -578,11 +565,11 @@ function compute_bvf_sq!(BVF, eos::AbstractEos, Ct, Sa, P, SpecVol, GeomZMid,
     backend = KA.get_backend(BVF)
     N, nCells = size(SpecVol)
     if eos isa Teos10Eos
-        bvf_teos10_kernel!(backend, nthreads)(BVF, Ct, Sa, P, SpecVol, minLayerCell,
-                                              maxLayerCell, Val(N); ndrange=nCells)
+        bvf_teos10_kernel!(backend, column_wg(N))(BVF, Ct, Sa, P, SpecVol, minLayerCell,
+                                                  maxLayerCell, Val(N); ndrange=(N, nCells))
     elseif eos isa LinearEos
-        bvf_linear_kernel!(backend, nthreads)(BVF, SpecVol, GeomZMid, minLayerCell,
-                                              maxLayerCell, Val(N); ndrange=nCells)
+        bvf_linear_kernel!(backend, column_wg(N))(BVF, SpecVol, GeomZMid, minLayerCell,
+                                                  maxLayerCell, Val(N); ndrange=(N, nCells))
     end
     return BVF
 end

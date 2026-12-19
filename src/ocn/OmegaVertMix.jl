@@ -52,6 +52,7 @@ using KernelAbstractions
 const KA = KernelAbstractions
 using ..OmegaConstants
 using ..TriDiagSolvers: thomas_diffusion_column!
+import ..static_reduce, ..static_foreach, ..column_wg, ..maybe_static_foreach, ..unroll_on
 # Kokkos::pow is the C library pow in Omega's CPU build (CUDA's on GPUs)
 using ..CLibm: libm_pow
 
@@ -93,19 +94,19 @@ end
 # ---------------------------------------------------------------------------
 @kernel function tangential_kernel!(Vt, U, nEdgesOnEdge, edgesOnEdge,
                                     weightsOnEdge, ::Val{N}, ::Val{ME}) where {N, ME}
-    iEdge = @index(Global, Linear)
-    @inbounds for k in 1:N
-        acc = zero(eltype(Vt))
-        for j in 1:ME
-            if j <= nEdgesOnEdge[iEdge]
-                jEdge = edgesOnEdge[j, iEdge]
-                if jEdge != 0
-                    acc += weightsOnEdge[j, iEdge] * U[k, jEdge]
-                end
-            end
+    k, iEdge = @index(Global, NTuple)
+    @inbounds Vt[k, iEdge] = static_reduce(tangential_term, zero(eltype(Vt)), Val(ME), iEdge, k,
+                                           nEdgesOnEdge[iEdge], edgesOnEdge, weightsOnEdge, U)
+end
+
+@inline function tangential_term(j, acc, iEdge, k, n, edgesOnEdge, weightsOnEdge, U)
+    @inbounds if j <= n
+        jEdge = edgesOnEdge[j, iEdge]
+        if jEdge != 0
+            acc += weightsOnEdge[j, iEdge] * U[k, jEdge]
         end
-        Vt[k, iEdge] = acc
     end
+    return acc
 end
 
 "`Vt[k,e] = sum_j weightsOnEdge[j,e] * U[k, edgesOnEdge[j,e]]` (TRiSK tangential velocity)."
@@ -113,8 +114,9 @@ function compute_tangential_velocity!(Vt, U, nEdgesOnEdge, edgesOnEdge, weightsO
                                       nthreads=NTHREADS)
     backend = KA.get_backend(Vt)
     N, nEdges = size(Vt)
-    tangential_kernel!(backend, nthreads)(Vt, U, nEdgesOnEdge, edgesOnEdge, weightsOnEdge,
-                                          Val(N), Val(size(edgesOnEdge, 1)); ndrange=nEdges)
+    tangential_kernel!(backend, column_wg(N))(Vt, U, nEdgesOnEdge, edgesOnEdge, weightsOnEdge,
+                                              Val(N), Val(size(edgesOnEdge, 1));
+                                              ndrange=(N, nEdges))
     return Vt
 end
 
@@ -128,47 +130,49 @@ end
                                          maxLayerEdgeTop, minLayerCell,
                                          maxLayerCell, params,
                                          ::Val{N}, ::Val{ME}) where {N, ME}
-    iCell = @index(Global, Linear)
+    # one thread per (interface, cell): the interior interfaces kmin+1..kmax
+    # (those next to the top and bottom also write their copy to kmin and
+    # kmax+1); a single-layer column keeps RiInit on its two interfaces
+    k, iCell = @index(Global, NTuple)
     @inbounds begin
         kmin = minLayerCell[iCell]
         kmax = maxLayerCell[iCell]
         RiInit = params[8]
-        for k in 1:N+1
-            if k >= kmin && k <= kmax + 1
-                Ri[k, iCell] = RiInit
-            end
-        end
-        for k in 2:N
-            if k >= kmin + 1 && k <= kmax
-                norm = 1.0e-12
-                acc = RiInit
-                for j in 1:ME
-                    if j <= nEdgesOnCell[iCell]
-                        jEdge = edgesOnCell[j, iCell]
-                        jCell = cellsOnCell[j, iCell]
-                        # Omega skips edges whose layer k is inactive
-                        if jEdge != 0 && jCell != 0 && k <= maxLayerEdgeTop[jEdge]
-                            dU = U[k-1, jEdge] - U[k, jEdge]
-                            dV = Vt[k-1, jEdge] - Vt[k, jEdge]
-                            dz = 0.5 * (GeomZMid[k-1, iCell] + GeomZMid[k-1, jCell] -
-                                        (GeomZMid[k, iCell] + GeomZMid[k, jCell]))
-                            shear2 = (dU * dU + dV * dV) / (dz * dz)
-                            riEdge = max(0.0, 0.5 * (BVF[k, iCell] + BVF[k, jCell])) /
-                                     (shear2 + 1.0e-12)
-                            w = 0.25 * dcEdge[jEdge] * dvEdge[jEdge]
-                            norm += w
-                            acc += w * riEdge
-                        end
-                    end
-                end
-                Ri[k, iCell] = acc / norm
-            end
-        end
-        if kmax >= kmin + 1
-            Ri[kmin, iCell]   = Ri[kmin+1, iCell]
-            Ri[kmax+1, iCell] = Ri[kmax, iCell]
+        if k >= 2 && k <= N && k >= kmin + 1 && k <= kmax
+            norm, acc = static_reduce(richardson_term, (1.0e-12, RiInit), Val(ME), iCell, k,
+                                      nEdgesOnCell[iCell], edgesOnCell, cellsOnCell,
+                                      maxLayerEdgeTop, U, Vt, GeomZMid, BVF, dcEdge, dvEdge)
+            r = acc / norm
+            Ri[k, iCell] = r
+            k == kmin + 1 && (Ri[kmin, iCell] = r)
+            k == kmax && (Ri[kmax+1, iCell] = r)
+        elseif kmax < kmin + 1 && k >= kmin && k <= kmax + 1
+            Ri[k, iCell] = RiInit
         end
     end
+end
+
+@inline function richardson_term(j, acc, iCell, k, nE, edgesOnCell, cellsOnCell, maxLayerEdgeTop,
+                                 U, Vt, GeomZMid, BVF, dcEdge, dvEdge)
+    norm, a = acc
+    @inbounds if j <= nE
+        jEdge = edgesOnCell[j, iCell]
+        jCell = cellsOnCell[j, iCell]
+        # Omega skips edges whose layer k is inactive
+        if jEdge != 0 && jCell != 0 && k <= maxLayerEdgeTop[jEdge]
+            dU = U[k-1, jEdge] - U[k, jEdge]
+            dV = Vt[k-1, jEdge] - Vt[k, jEdge]
+            dz = 0.5 * (GeomZMid[k-1, iCell] + GeomZMid[k-1, jCell] -
+                        (GeomZMid[k, iCell] + GeomZMid[k, jCell]))
+            shear2 = (dU * dU + dV * dV) / (dz * dz)
+            riEdge = max(0.0, 0.5 * (BVF[k, iCell] + BVF[k, jCell])) /
+                     (shear2 + 1.0e-12)
+            w = 0.25 * dcEdge[jEdge] * dvEdge[jEdge]
+            norm += w
+            a += w * riEdge
+        end
+    end
+    return (norm, a)
 end
 
 """
@@ -185,11 +189,12 @@ function compute_grad_richardson!(Ri, U, Vt, BVF, GeomZMid, nEdgesOnCell, edgesO
                                   minLayerCell, maxLayerCell, params; nthreads=NTHREADS)
     backend = KA.get_backend(Ri)
     N, nCells = size(GeomZMid)
-    grad_richardson_kernel!(backend, nthreads)(Ri, U, Vt, BVF, GeomZMid, nEdgesOnCell,
-                                               edgesOnCell, cellsOnCell, dcEdge, dvEdge,
-                                               maxLayerEdgeTop, minLayerCell, maxLayerCell,
-                                               params, Val(N), Val(size(edgesOnCell, 1));
-                                               ndrange=nCells)
+    grad_richardson_kernel!(backend, column_wg(N + 1))(Ri, U, Vt, BVF, GeomZMid, nEdgesOnCell,
+                                                       edgesOnCell, cellsOnCell, dcEdge, dvEdge,
+                                                       maxLayerEdgeTop, minLayerCell,
+                                                       maxLayerCell, params, Val(N),
+                                                       Val(size(edgesOnCell, 1));
+                                                       ndrange=(N + 1, nCells))
     return Ri
 end
 
@@ -198,33 +203,44 @@ end
 # ---------------------------------------------------------------------------
 @kernel function smooth_121_kernel!(Out, A, B, In, minLayerCell,
                                     maxLayerCell, ::Val{N}, ::Val{NL}) where {N, NL}
+    # (level and pass loops unrolled at compile time on the GPU, loops on the CPU,
+    # where the unrolled N = 60 form crashes LLVM's loop vectorizer in the Enzyme
+    # reverse kernel; pass p reads A and writes B when p is odd, the reverse when
+    # even, as the former swap)
     iCell = @index(Global, Linear)
     @inbounds begin
         kmin = minLayerCell[iCell]
         kmax = maxLayerCell[iCell]
-        for k in 1:N+1
-            if k >= kmin && k <= kmax + 1
-                A[k, iCell] = In[k, iCell]
-            end
-        end
-        cur = A
-        nxt = B
-        for _ in 1:NL
-            for k in 2:N
-                if k >= kmin + 1 && k <= kmax
-                    nxt[k, iCell] = (cur[k-1, iCell] + 2.0 * cur[k, iCell] + cur[k+1, iCell]) / 4.0
-                end
-            end
-            nxt[kmin, iCell]   = cur[kmin, iCell]
-            nxt[kmax+1, iCell] = cur[kmax+1, iCell]
-            cur, nxt = nxt, cur
-        end
-        for k in 1:N+1
-            if k >= kmin && k <= kmax + 1
-                Out[k, iCell] = cur[k, iCell]
-            end
-        end
+        U = unroll_on(A)
+        maybe_static_foreach(smooth_copy!, Val(N + 1), U, iCell, kmin, kmax, A, In)
+        maybe_static_foreach(smooth_pass!, Val(NL), U, iCell, kmin, kmax, A, B, Val(N))
+        maybe_static_foreach(smooth_copy!, Val(N + 1), U, iCell, kmin, kmax, Out,
+                             iseven(NL) ? A : B)
     end
+end
+
+@inline function smooth_copy!(k, iCell, kmin, kmax, dst, src)
+    @inbounds if k >= kmin && k <= kmax + 1
+        dst[k, iCell] = src[k, iCell]
+    end
+    return nothing
+end
+
+@inline function smooth_pass!(p, iCell, kmin, kmax, A, B, ::Val{N}) where {N}
+    cur = isodd(p) ? A : B
+    nxt = isodd(p) ? B : A
+    maybe_static_foreach(smooth_point!, Val(N - 1), unroll_on(A), iCell, kmin, kmax, cur, nxt)
+    @inbounds nxt[kmin, iCell]   = cur[kmin, iCell]
+    @inbounds nxt[kmax+1, iCell] = cur[kmax+1, iCell]
+    return nothing
+end
+
+@inline function smooth_point!(j, iCell, kmin, kmax, cur, nxt)
+    k = j + 1                                   # interfaces 2..N
+    @inbounds if k >= kmin + 1 && k <= kmax
+        nxt[k, iCell] = (cur[k-1, iCell] + 2.0 * cur[k, iCell] + cur[k+1, iCell]) / 4.0
+    end
+    return nothing
 end
 
 "OneTwoOneFilter: `nloops` passes of `(x[k-1] + 2x[k] + x[k+1])/4` on interior interfaces."
@@ -255,37 +271,35 @@ end
                                         minLayerCell, maxLayerCell,
                                         params, ::Val{N}, ::Val{Shear},
                                         ::Val{Conv}) where {N, Shear, Conv}
-    iCell = @index(Global, Linear)
+    k, iCell = @index(Global, NTuple)
     @inbounds begin
         kmin = minLayerCell[iCell]
         kmax = maxLayerCell[iCell]
-        backDiff = params[1]; backVisc = params[2]
-        convDiff = params[3]; trigger = params[4]
-        base = params[5]; ricrit = params[6]; ex = params[7]
-        for k in 1:N+1
-            if k >= kmin && k <= kmax + 1
-                d = backDiff
-                v = backVisc
-                if k >= kmin + 1 && k <= kmax          # interior interfaces
-                    if Shear
-                        s = shear_coeff(RiSmoothed[k, iCell], base, ricrit, ex)
-                        d += s
-                        v += s
-                    end
-                    if Conv
-                        if BVF[k, iCell] < trigger
-                            d += convDiff
-                            v += convDiff
-                        end
+        if k >= kmin && k <= kmax + 1
+            backDiff = params[1]; backVisc = params[2]
+            convDiff = params[3]; trigger = params[4]
+            base = params[5]; ricrit = params[6]; ex = params[7]
+            d = backDiff
+            v = backVisc
+            if k >= kmin + 1 && k <= kmax          # interior interfaces
+                if Shear
+                    s = shear_coeff(RiSmoothed[k, iCell], base, ricrit, ex)
+                    d += s
+                    v += s
+                end
+                if Conv
+                    if BVF[k, iCell] < trigger
+                        d += convDiff
+                        v += convDiff
                     end
                 end
-                if k == kmin || k == kmax + 1
-                    d = zero(d)
-                    v = zero(v)
-                end
-                VertDiff[k, iCell] = d
-                VertVisc[k, iCell] = v
             end
+            if k == kmin || k == kmax + 1
+                d = zero(d)
+                v = zero(v)
+            end
+            VertDiff[k, iCell] = d
+            VertVisc[k, iCell] = v
         end
     end
 end
@@ -313,21 +327,24 @@ function compute_vert_mix!(VertDiff, VertVisc, Ri, RiSmoothed, work, U, Vt, BVF,
         smooth_121!(RiSmoothed, Ri, work, minLayerCell, maxLayerCell, ri_smooth_loops;
                     nthreads)
     end
-    vert_mix_coeff_kernel!(backend, nthreads)(VertDiff, VertVisc, RiSmoothed, BVF,
-                                              minLayerCell, maxLayerCell, params, Val(N),
-                                              Val(shear), Val(convective); ndrange=nCells)
+    vert_mix_coeff_kernel!(backend, column_wg(N + 1))(VertDiff, VertVisc, RiSmoothed, BVF,
+                                                      minLayerCell, maxLayerCell, params, Val(N),
+                                                      Val(shear), Val(convective);
+                                                      ndrange=(N + 1, nCells))
     return nothing
 end
 
 # ---------------------------------------------------------------------------
 # Implicit velocity mixing (VelVertMixSetupOnEdge + TriDiagDiffSolver)
 # ---------------------------------------------------------------------------
-@kernel function vel_vmix_kernel!(Unew, G, H, X, Hw, Xw, Y, U, SpecVol,
+# setup of the tridiagonal system, one thread per (layer, edge); then the solve
+# and the copy of the inactive layers, one thread per edge (vel_vmix_solve_kernel!)
+@kernel function vel_vmix_kernel!(G, H, X, U, SpecVol,
                                   KECell, PseudoThick, VertVisc,
                                   cellsOnEdge, minLayerEdgeBot,
                                   maxLayerEdgeTop, dt, dragParams,
                                   n::Val{N}, ::Val{Drag}, ::Val{Rayleigh}) where {N, Drag, Rayleigh}
-    iEdge = @index(Global, Linear)
+    k, iEdge = @index(Global, NTuple)
     @inbounds begin
         kmin = minLayerEdgeBot[iEdge]
         kmax = maxLayerEdgeTop[iEdge]
@@ -336,42 +353,52 @@ end
         DT = dt[1]
         Cd = dragParams[1]
         Ray = dragParams[2]
-        for k in 1:N
-            g = 0.0
-            h = 1.0
-            x = 0.0
-            if k >= kmin && k <= kmax
-                hk = 0.5 * (PseudoThick[k, c0] + PseudoThick[k, c1])
-                h = hk
-                if Rayleigh
-                    h += DT * Ray * hk
-                end
-                x = hk * U[k, iEdge]
-                if Drag
-                    if k == kmax
-                        svk = 0.5 * (SpecVol[k, c0] + SpecVol[k, c1])
-                        vel = sqrt(KECell[k, c0] + KECell[k, c1])
-                        h += DT * Cd * vel / (RhoSw * svk)
-                    end
-                end
-                if k < kmax
-                    hkp1 = 0.5 * (PseudoThick[k+1, c0] + PseudoThick[k+1, c1])
-                    hbot = 0.5 * (hk + hkp1)
-                    svbot = (0.5 * (SpecVol[k, c0] + SpecVol[k, c1]) * hkp1 +
-                             0.5 * (SpecVol[k+1, c0] + SpecVol[k+1, c1]) * hk) / (hk + hkp1)
-                    viscAlpha = 0.5 * (VertVisc[k+1, c0] + VertVisc[k+1, c1]) / (RhoSw * svbot)
-                    g = DT * viscAlpha / hbot
+        g = 0.0
+        h = 1.0
+        x = 0.0
+        if k >= kmin && k <= kmax
+            hk = 0.5 * (PseudoThick[k, c0] + PseudoThick[k, c1])
+            h = hk
+            if Rayleigh
+                h += DT * Ray * hk
+            end
+            x = hk * U[k, iEdge]
+            if Drag
+                if k == kmax
+                    svk = 0.5 * (SpecVol[k, c0] + SpecVol[k, c1])
+                    vel = sqrt(KECell[k, c0] + KECell[k, c1])
+                    h += DT * Cd * vel / (RhoSw * svk)
                 end
             end
-            G[k, iEdge] = g
-            H[k, iEdge] = h
-            X[k, iEdge] = x
+            if k < kmax
+                hkp1 = 0.5 * (PseudoThick[k+1, c0] + PseudoThick[k+1, c1])
+                hbot = 0.5 * (hk + hkp1)
+                svbot = (0.5 * (SpecVol[k, c0] + SpecVol[k, c1]) * hkp1 +
+                         0.5 * (SpecVol[k+1, c0] + SpecVol[k+1, c1]) * hk) / (hk + hkp1)
+                viscAlpha = 0.5 * (VertVisc[k+1, c0] + VertVisc[k+1, c1]) / (RhoSw * svbot)
+                g = DT * viscAlpha / hbot
+            end
         end
-        thomas_diffusion_column!(Y, Hw, Xw, G, H, X, iEdge, n)
-        for k in 1:N
-            Unew[k, iEdge] = (k >= kmin && k <= kmax) ? Y[k, iEdge] : U[k, iEdge]
-        end
+        G[k, iEdge] = g
+        H[k, iEdge] = h
+        X[k, iEdge] = x
     end
+end
+
+@kernel function vel_vmix_solve_kernel!(Unew, G, H, X, Hw, Xw, Y, U, minLayerEdgeBot,
+                                        maxLayerEdgeTop, n::Val{N}) where {N}
+    iEdge = @index(Global, Linear)
+    @inbounds begin
+        kmin = minLayerEdgeBot[iEdge]
+        kmax = maxLayerEdgeTop[iEdge]
+        thomas_diffusion_column!(Y, Hw, Xw, G, H, X, iEdge, n)
+        maybe_static_foreach(vmix_copy_out!, n, unroll_on(U), iEdge, kmin, kmax, Unew, Y, U)
+    end
+end
+
+@inline function vmix_copy_out!(k, i, kmin, kmax, Unew, Y, U)
+    @inbounds Unew[k, i] = (k >= kmin && k <= kmax) ? Y[k, i] : U[k, i]
+    return nothing
 end
 
 """
@@ -391,11 +418,13 @@ function vel_vert_mix_implicit!(Unew, U, work, SpecVol, KECell, PseudoThick, Ver
                                 nthreads=NTHREADS)
     backend = KA.get_backend(Unew)
     N, nEdges = size(U)
-    vel_vmix_kernel!(backend, nthreads)(Unew, work.eG, work.eH, work.eX, work.eHw, work.eXw,
-                                        work.eY, U, SpecVol, KECell, PseudoThick, VertVisc,
-                                        cellsOnEdge, minLayerEdgeBot, maxLayerEdgeTop, dt,
-                                        dragParams, Val(N), Val(bottom_drag), Val(rayleigh);
-                                        ndrange=nEdges)
+    vel_vmix_kernel!(backend, column_wg(N))(work.eG, work.eH, work.eX, U, SpecVol, KECell,
+                                            PseudoThick, VertVisc, cellsOnEdge, minLayerEdgeBot,
+                                            maxLayerEdgeTop, dt, dragParams, Val(N),
+                                            Val(bottom_drag), Val(rayleigh); ndrange=(N, nEdges))
+    vel_vmix_solve_kernel!(backend, nthreads)(Unew, work.eG, work.eH, work.eX, work.eHw,
+                                              work.eXw, work.eY, U, minLayerEdgeBot,
+                                              maxLayerEdgeTop, Val(N); ndrange=nEdges)
     return Unew
 end
 
@@ -403,42 +432,57 @@ end
 # Implicit tracer mixing (TracerVertMixSetupOnCell + TriDiagDiffSolver)
 # tracers are (nTracers, N, nCells) as in PrognosticVars
 # ---------------------------------------------------------------------------
-@kernel function tracer_vmix_kernel!(TrNew, G, H, X, Hw, Xw, Y, Tr, SpecVol,
+# setup of the tridiagonal systems, one thread per (layer, cell, tracer); then
+# the solve and the copy of the inactive layers, one thread per (cell, tracer)
+# (tracer_vmix_solve_kernel!)
+@kernel function tracer_vmix_kernel!(G, H, X, Tr, SpecVol,
                                      PseudoThick, VertDiff,
                                      minLayerCell, maxLayerCell, dt,
                                      n::Val{N}) where {N}
-    iCell, l = @index(Global, NTuple)
+    k, iCell, l = @index(Global, NTuple)
     @inbounds begin
         kmin = minLayerCell[iCell]
         kmax = maxLayerCell[iCell]
         DT = dt[1]
+        g = 0.0
+        h = 1.0
+        x = 0.0
+        if k >= kmin && k <= kmax
+            hk = PseudoThick[k, iCell]
+            h = hk
+            x = hk * Tr[l, k, iCell]
+            if k < kmax
+                hkp1 = PseudoThick[k+1, iCell]
+                hbot = 0.5 * (hk + hkp1)
+                svbot = (SpecVol[k, iCell] * hkp1 + SpecVol[k+1, iCell] * hk) / (hk + hkp1)
+                diffAlpha = VertDiff[k+1, iCell] / (RhoSw * svbot)
+                g = DT * diffAlpha / hbot
+            end
+        end
+        G[k, iCell, l] = g
+        H[k, iCell, l] = h
+        X[k, iCell, l] = x
+    end
+end
+
+@kernel function tracer_vmix_solve_kernel!(TrNew, G, H, X, Hw, Xw, Y, Tr,
+                                           minLayerCell, maxLayerCell,
+                                           n::Val{N}) where {N}
+    iCell, l = @index(Global, NTuple)
+    @inbounds begin
+        kmin = minLayerCell[iCell]
+        kmax = maxLayerCell[iCell]
         Gl = view(G, :, :, l); Hl = view(H, :, :, l); Xl = view(X, :, :, l)
         Hwl = view(Hw, :, :, l); Xwl = view(Xw, :, :, l); Yl = view(Y, :, :, l)
-        for k in 1:N
-            g = 0.0
-            h = 1.0
-            x = 0.0
-            if k >= kmin && k <= kmax
-                hk = PseudoThick[k, iCell]
-                h = hk
-                x = hk * Tr[l, k, iCell]
-                if k < kmax
-                    hkp1 = PseudoThick[k+1, iCell]
-                    hbot = 0.5 * (hk + hkp1)
-                    svbot = (SpecVol[k, iCell] * hkp1 + SpecVol[k+1, iCell] * hk) / (hk + hkp1)
-                    diffAlpha = VertDiff[k+1, iCell] / (RhoSw * svbot)
-                    g = DT * diffAlpha / hbot
-                end
-            end
-            Gl[k, iCell] = g
-            Hl[k, iCell] = h
-            Xl[k, iCell] = x
-        end
         thomas_diffusion_column!(Yl, Hwl, Xwl, Gl, Hl, Xl, iCell, n)
-        for k in 1:N
-            TrNew[l, k, iCell] = (k >= kmin && k <= kmax) ? Yl[k, iCell] : Tr[l, k, iCell]
-        end
+        maybe_static_foreach(tracer_vmix_copy_out!, n, unroll_on(Tr), iCell, l, kmin, kmax,
+                             TrNew, Yl, Tr)
     end
+end
+
+@inline function tracer_vmix_copy_out!(k, i, l, kmin, kmax, TrNew, Yl, Tr)
+    @inbounds TrNew[l, k, i] = (k >= kmin && k <= kmax) ? Yl[k, i] : Tr[l, k, i]
+    return nothing
 end
 
 """
@@ -453,10 +497,13 @@ function tracer_vert_mix_implicit!(TrNew, Tr, work, SpecVol, PseudoThick, VertDi
     backend = KA.get_backend(TrNew)
     nT, N, nCells = size(Tr)
     size(work.cG, 3) >= nT || error("VertMixWorkspace built for fewer tracers")
-    tracer_vmix_kernel!(backend, nthreads)(TrNew, work.cG, work.cH, work.cX, work.cHw,
-                                           work.cXw, work.cY, Tr, SpecVol, PseudoThick,
-                                           VertDiff, minLayerCell, maxLayerCell, dt, Val(N);
-                                           ndrange=(nCells, nT))
+    tracer_vmix_kernel!(backend, (column_wg(N)..., 1))(work.cG, work.cH, work.cX, Tr, SpecVol,
+                                                       PseudoThick, VertDiff, minLayerCell,
+                                                       maxLayerCell, dt, Val(N);
+                                                       ndrange=(N, nCells, nT))
+    tracer_vmix_solve_kernel!(backend, nthreads)(TrNew, work.cG, work.cH, work.cX, work.cHw,
+                                                 work.cXw, work.cY, Tr, minLayerCell,
+                                                 maxLayerCell, Val(N); ndrange=(nCells, nT))
     return TrNew
 end
 
