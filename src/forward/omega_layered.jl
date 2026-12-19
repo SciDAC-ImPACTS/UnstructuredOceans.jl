@@ -1166,9 +1166,11 @@ function layered_tracer_tendency!(L::OmegaLayered, Tend, Prog, Diag, Mesh, dt;
             olv_vert_flux!(backend, column_wg(N + 1))(S.vertFlux, S.vertLoFlux, S.provTracers,
                                                       a.provH, a.wTr, c3, a.minLC, a.maxLC, VNT,
                                                       VN, Val(O), Val(true), ndrange=(N + 1, nC))
-            olv_vert_fct_tend!(backend, nthreads)(tend, S.flxIn, S.flxOut, S.work, S.provTracers,
-                                                  a.provH, a.wTr, S.vertFlux, S.vertLoFlux, dt,
-                                                  a.minLC, a.maxLC, VNT, VN, ndrange=nC)
+            olv_vert_fct_bounds!(backend, column_wg(N))(S.flxIn, S.flxOut, S.work, S.provTracers,
+                                                        a.provH, a.wTr, S.vertFlux, S.vertLoFlux, dt,
+                                                        a.minLC, a.maxLC, VNT, VN, ndrange=(N, nC))
+            olv_vert_fct_apply!(backend, column_wg(N))(tend, S.flxIn, S.flxOut, S.work, S.vertFlux,
+                                                       a.minLC, a.maxLC, VNT, VN, ndrange=(N, nC))
         else
             olv_vert_flux!(backend, column_wg(N + 1))(S.vertFlux, S.vertLoFlux, tr, h, a.wTr, c3,
                                                       a.minLC, a.maxLC, VNT, VN, Val(O),

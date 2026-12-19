@@ -10,8 +10,8 @@ using UnstructuredOceans
 using Enzyme
 using Checkpointing
 import KernelAbstractions as KA
-import UnstructuredOceans: OceanModel, AbstractLoss, SshSquared, ocn_checkpoint_copy,
-                           loss_after_step!, loss_final!
+import UnstructuredOceans: OceanModel, AbstractLoss, SshSquared, TimeIntegrated, ocn_checkpoint_copy,
+                           ocn_loss!, loss_final!
 
 # Differentiating the whole multi-timestep loop in one `autodiff` call keeps every
 # step's Enzyme tape resident (on a GPU in the CUDA in-kernel malloc heap, which
@@ -23,7 +23,7 @@ import UnstructuredOceans: OceanModel, AbstractLoss, SshSquared, ocn_checkpoint_
 # What Checkpointing.jl 0.12 stores: its Enzyme rule for `checkpoint_for` keeps
 # `deepcopy(body)` of the loop-body closure before the loop, and Revolve stores
 # `deepcopy(body)` at every checkpoint and restores with another deepcopy. The
-# closure captures one `_Ckpt` (the model, the loss and the loss accumulator), so
+# closure captures one `_Ckpt` (the model, the per-step loss part and the accumulator), so
 # by default every checkpoint would be a deep copy of the whole model: mesh, Diag,
 # Tend, parameters and scratch arrays included. That is correct but costs a full
 # model per checkpoint. `_Ckpt{:state}` overrides `deepcopy` to copy only the
@@ -31,42 +31,58 @@ import UnstructuredOceans: OceanModel, AbstractLoss, SshSquared, ocn_checkpoint_
 # arrays of the multilayer state) and to share the rest; `_Ckpt{:full}` keeps the
 # deep copy. The shadow closure is never copied: all steps accumulate into the
 # same shadow model.
+#
+# The loop body (the closure Revolve differentiates one step at a time with its own
+# `autodiff`) captures a `_Ckpt` of the model, the per-step part of the loss and the
+# loss accumulator only. The per-step part is `nothing` for every loss evaluated on
+# the final state alone (SshSquared, WeightedSum, Misfit, RegionTracerContent), so
+# the body's type, and with it Enzyme's compiled step adjoint, is the same for all of
+# them: a new loss of that kind reuses the step adjoint compiled for the first one
+# (only the small outer function with the final loss is compiled again). A
+# TimeIntegrated loss carries its inner loss in the body, so it is one more step
+# specialisation per inner loss type. The weights of a loss are run-time data in any
+# case (the same type for different weights).
 mutable struct _Ckpt{S, M, L, A}
     model::M
-    loss::L
+    lstep::L    # loss_after_step part: `nothing`, or the inner loss of a TimeIntegrated loss
     acc::A      # 1-element loss accumulator (its shadow is the seed dJ/dJ = 1)
 end
-_Ckpt{S}(model, loss, acc) where {S} =
-    _Ckpt{S, typeof(model), typeof(loss), typeof(acc)}(model, loss, acc)
+_Ckpt{S}(model, lstep, acc) where {S} =
+    _Ckpt{S, typeof(model), typeof(lstep), typeof(acc)}(model, lstep, acc)
+
+# the per-step part of a loss and of its shadow
+_step_loss(::AbstractLoss) = nothing
+_step_loss(loss::TimeIntegrated) = loss.loss
 
 function Base.deepcopy_internal(x::_Ckpt{:state}, d::IdDict)
     haskey(d, x) && return d[x]
     # the loss parameters (weights, reference, mask) are never written; the
     # accumulator is copied so that steps recomputed by Revolve do not add to the
     # live loss value
-    y = _Ckpt{:state}(ocn_checkpoint_copy(x.model), x.loss, copy(x.acc))
+    y = _Ckpt{:state}(ocn_checkpoint_copy(x.model), x.lstep, copy(x.acc))
     d[x] = y
     return y
 end
 
+_ckpt_step!(ck::_Ckpt{S, M, Nothing}) where {S, M} = (UnstructuredOceans.ocn_step!(ck.model); nothing)
 _ckpt_step!(ck::_Ckpt) = (UnstructuredOceans.ocn_step!(ck.model);
-                          loss_after_step!(ck.acc, ck.loss, ck.model); nothing)
+                          ocn_loss!(ck.acc, ck.lstep, ck.model); nothing)
 
-function _ckpt_loss(ck::_Ckpt, scheme::Checkpointing.Scheme, nsteps::Int)
+function _ckpt_loss(ck::_Ckpt, loss::AbstractLoss, scheme::Checkpointing.Scheme, nsteps::Int)
     @ad_checkpoint scheme for i = 1:nsteps
         _ckpt_step!(ck)
     end
-    loss_final!(ck.acc, ck.loss, ck.model)
+    loss_final!(ck.acc, loss, ck.model)
     return nothing
 end
 
 # the same loss without checkpointing (one tape for all steps): the reference the
 # checkpointed gradient is compared with bitwise in the tests
-function _plain_loss(ck::_Ckpt, nsteps::Int)
+function _plain_loss(ck::_Ckpt, loss::AbstractLoss, nsteps::Int)
     for i = 1:nsteps
         _ckpt_step!(ck)
     end
-    loss_final!(ck.acc, ck.loss, ck.model)
+    loss_final!(ck.acc, loss, ck.model)
     return nothing
 end
 
@@ -139,13 +155,15 @@ function UnstructuredOceans.ocn_run_loop_checkpointed!(model::OceanModel, d_mode
     dl      = d_loss === nothing ? Enzyme.make_zero(loss) : d_loss
     (d_loss === nothing || d_loss !== loss) ||
         throw(ArgumentError("d_loss must not alias loss"))
-    ck  = _Ckpt{snapshot}(m, loss, acc)
-    dck = _Ckpt{snapshot}(dm, dl, d_acc)
+    ck  = _Ckpt{snapshot}(m, _step_loss(loss), acc)
+    dck = _Ckpt{snapshot}(dm, _step_loss(dl), d_acc)
+    # the loss is its own argument (not part of the loop body), see _Ckpt
+    aloss = Enzyme.Compiler.guaranteed_const(typeof(loss)) ? Const(loss) : Duplicated(loss, dl)
     if checkpointing
         scheme = Revolve(nsnaps; verbose = verbose)
-        autodiff(mode, _ckpt_loss, Const, Duplicated(ck, dck), Const(scheme), Const(nsteps))
+        autodiff(mode, _ckpt_loss, Const, Duplicated(ck, dck), aloss, Const(scheme), Const(nsteps))
     else
-        autodiff(mode, _plain_loss, Const, Duplicated(ck, dck), Const(nsteps))
+        autodiff(mode, _plain_loss, Const, Duplicated(ck, dck), aloss, Const(nsteps))
     end
     return Array(acc)[1]
 end

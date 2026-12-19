@@ -100,28 +100,43 @@ _loss_field(model, ::Val{:layerThickness}) = model.Prog.layerThickness[end]
 _loss_field(model, ::Val{:tracers}) = model.Prog.tracers[end]
 _loss_field(model, ::Val{:normalBarotropicVelocity}) = model.Prog.normalBarotropicVelocity[end]
 
+# Single work-item loss kernels: the running sum is kept in a register and stored once
+# (same additions in the same order as accumulating into acc[1]), so the reverse kernel
+# needs no per-iteration cache (see sum_array).
 @kernel function loss_wsum!(acc, x, w, n)
-    @inbounds for j = 1:n
-        acc[1] = acc[1] + w[j] * x[j]
+    @inbounds begin
+        a = acc[1]
+        for j = 1:n
+            a = a + w[j] * x[j]
+        end
+        acc[1] = a
     end
 end
 
 @kernel function loss_misfit!(acc, x, ref, w, n)
-    @inbounds for j = 1:n
-        d = x[j] - ref[j]
-        acc[1] = acc[1] + w[j] * d * d
+    @inbounds begin
+        a = acc[1]
+        for j = 1:n
+            d = x[j] - ref[j]
+            a = a + w[j] * d * d
+        end
+        acc[1] = a
     end
 end
 
 @kernel function loss_tracer_content!(acc, tr, h, mask, minLC, maxLC, ::Val{L}, nC, N) where {L}
-    @inbounds for c = 1:nC
-        s = 0.0
-        for k = 1:N
-            if k >= minLC[c] && k <= maxLC[c]
-                s += h[k, c] * tr[L, k, c]
+    @inbounds begin
+        a = acc[1]
+        for c = 1:nC
+            s = 0.0
+            for k = 1:N
+                if k >= minLC[c] && k <= maxLC[c]
+                    s += h[k, c] * tr[L, k, c]
+                end
             end
+            a = a + mask[c] * s
         end
-        acc[1] = acc[1] + mask[c] * s
+        acc[1] = a
     end
 end
 
