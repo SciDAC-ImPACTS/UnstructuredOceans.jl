@@ -109,7 +109,7 @@ end
 # FCTTracerCurFill + FCTTracerMinMax
 @kernel function olt_minmax!(tmin, tmax, tr, nEdgesOnCell, cellsOnCell,
                              minLC, maxLC, ::Val{NT}, ::Val{NV},
-                             ::Val{ME}) where {NT, NV, ME}
+                             ::Val{ME}, ::Val{FD}=Val(nothing)) where {NT, NV, ME, FD}
     c = @index(Global, Linear)
     @inbounds begin
         nE = nEdgesOnCell[c]
@@ -126,6 +126,28 @@ end
                             lo = min(lo, tr[l, k, cc])
                         end
                     end
+                end
+                if FD !== nothing
+                    # bound ties (TracerTendency.fct_bound): mean of the candidates within
+                    # tol |bound|; derivative only
+                    t0 = tr[l, k, c]
+                    τh = FD[2] * abs(hi); τl = FD[2] * abs(lo)
+                    th = abs(t0 - hi) <= τh; tl = abs(t0 - lo) <= τl
+                    sh = ifelse(th, t0, 0.0); nh = ifelse(th, 1.0, 0.0)
+                    sl = ifelse(tl, t0, 0.0); nl = ifelse(tl, 1.0, 0.0)
+                    for i in 1:ME
+                        cc = cellsOnCell[i, c]
+                        if i <= nE && cc != 0
+                            if k >= minLC[cc] && k <= maxLC[cc]
+                                v = tr[l, k, cc]
+                                th = abs(v - hi) <= τh; tl = abs(v - lo) <= τl
+                                sh += ifelse(th, v, 0.0); nh += ifelse(th, 1.0, 0.0)
+                                sl += ifelse(tl, v, 0.0); nl += ifelse(tl, 1.0, 0.0)
+                            end
+                        end
+                    end
+                    lo = TracerTendency.fct_redirect(lo, sl / nl)
+                    hi = TracerTendency.fct_redirect(hi, sh / nh)
                 end
                 tmin[l, k, c] = lo
                 tmax[l, k, c] = hi
@@ -183,7 +205,7 @@ end
                                  nEdgesOnCell, edgesOnCell, edgeSignOnCell,
                                  areaCell, dt, minLEB, maxLET,
                                  minLC, maxLC, ::Val{NT}, ::Val{NV},
-                                 ::Val{ME}) where {NT, NV, ME}
+                                 ::Val{ME}, ::Val{FD}=Val(nothing)) where {NT, NV, ME, FD}
     c = @index(Global, Linear)
     @inbounds begin
         invA = 1.0 / areaCell[c]
@@ -199,9 +221,18 @@ end
                         e = edgesOnCell[i, c]
                         if k >= minLEB[e] && k <= maxLET[e]
                             sf = edgeSignOnCell[i, c] * invA
-                            wt += sf * lo[l, k, e]
-                            fout += min(0.0, sf * hi[l, k, e])
-                            fin += max(0.0, sf * hi[l, k, e])
+                            if FD === nothing   # stock: the former source, verbatim (GPU bitwise)
+                                wt += sf * lo[l, k, e]
+                                fout += min(0.0, sf * hi[l, k, e])
+                                fin += max(0.0, sf * hi[l, k, e])
+                            else
+                                # the same wt update as stock (a second use of sf * lo would
+                                # change the GPU FMA contraction); |sf * lo| = |lo| invA
+                                wt += sf * lo[l, k, e]
+                                sl = abs(lo[l, k, e]) * invA
+                                fout += TracerTendency.fct_neg(sf * hi[l, k, e], sl, Val(FD))
+                                fin += TracerTendency.fct_pos(sf * hi[l, k, e], sl, Val(FD))
+                            end
                         end
                     end
                 end
@@ -209,11 +240,23 @@ end
                 tUp = (tr[l, k, c] * h[k, c] + dtv * wt) * hpi
                 tMinNew = tUp + dtv * fout * hpi
                 tMaxNew = tUp + dtv * fin * hpi
-                sIn = (tmax[l, k, c] - tUp) / (tMaxNew - tUp + TracerTendency.FCT_EPS)
-                sOut = (tUp - tmin[l, k, c]) / (tUp - tMinNew + TracerTendency.FCT_EPS)
-                work[l, k, c] = wt
-                flxIn[l, k, c] = min(1.0, max(0.0, sIn))
-                flxOut[l, k, c] = min(1.0, max(0.0, sOut))
+                if FD === nothing   # stock: the former source, verbatim
+                    sIn = (tmax[l, k, c] - tUp) / (tMaxNew - tUp + TracerTendency.FCT_EPS)
+                    sOut = (tUp - tmin[l, k, c]) / (tUp - tMinNew + TracerTendency.FCT_EPS)
+                    work[l, k, c] = wt
+                    flxIn[l, k, c] = min(1.0, max(0.0, sIn))
+                    flxOut[l, k, c] = min(1.0, max(0.0, sOut))
+                else
+                    tmx = tmax[l, k, c]; tmn = tmin[l, k, c]
+                    nIn = tmx - tUp; dIn = tMaxNew - tUp + TracerTendency.FCT_EPS
+                    nOut = tUp - tmn; dOut = tUp - tMinNew + TracerTendency.FCT_EPS
+                    sIn = nIn / dIn
+                    sOut = nOut / dOut
+                    sc = max(abs(tmx), abs(tmn))
+                    work[l, k, c] = wt
+                    flxIn[l, k, c] = TracerTendency.fct_limit(sIn, nIn, dIn, sc, Val(FD))
+                    flxOut[l, k, c] = TracerTendency.fct_limit(sOut, nOut, dOut, sc, Val(FD))
+                end
             end
         end
     end
@@ -221,15 +264,22 @@ end
 
 # FCTRescaleHighOrderFlux
 @kernel function olt_fct_rescale!(hi, flxIn, flxOut, cellsOnEdge,
-                                  minLEB, maxLET, ::Val{NT}, ::Val{NV}) where {NT, NV}
+                                  minLEB, maxLET, ::Val{NT}, ::Val{NV}, lo=nothing,
+                                  ::Val{FD}=Val(nothing)) where {NT, NV, FD}
     e = @index(Global, Linear)
     @inbounds begin
         c1 = cellsOnEdge[1, e]; c2 = cellsOnEdge[2, e]
         for k in 1:NV, l in 1:NT
             if k >= minLEB[e] && k <= maxLET[e]
                 f = hi[l, k, e]
-                hi[l, k, e] = max(0.0, f) * min(flxOut[l, k, c1], flxIn[l, k, c2]) +
-                              min(0.0, f) * min(flxIn[l, k, c1], flxOut[l, k, c2])
+                if FD === nothing
+                    hi[l, k, e] = max(0.0, f) * min(flxOut[l, k, c1], flxIn[l, k, c2]) +
+                                  min(0.0, f) * min(flxIn[l, k, c1], flxOut[l, k, c2])
+                else
+                    hi[l, k, e] = TracerTendency.fct_rescaled(f, flxOut[l, k, c1], flxIn[l, k, c2],
+                                                              flxIn[l, k, c1], flxOut[l, k, c2],
+                                                              lo[l, k, e], Val(FD))
+                end
             end
         end
     end
@@ -270,6 +320,7 @@ Tendencies::computeTracerTendenciesOnly, horizontal advection part
 """
 function layered_tracer_hadv!(L, Tend, tr, h, Diag, Mesh, dt; nthreads=DEFAULT_NTHREADS)
     o = layered_options(L); a = L.a
+    VFD = Val(get(o, :fctDeriv, nothing))   # Advection.FCTDerivative (nothing = stock)
     o.trHAdv === :none && return nothing
     tend = Tend.tendTracers
     backend = KA.get_backend(tend)
@@ -294,7 +345,7 @@ function layered_tracer_hadv!(L, Tend, tr, h, Diag, Mesh, dt; nthreads=DEFAULT_N
                                   C.edgeSignOnCell, E.dvEdge, C.areaCell, dt, a.minLC, a.maxLC,
                                   VNV, VME, ndrange=nC)
     olt_minmax!(backend, nthreads)(S.tracerMin, S.tracerMax, tr, C.nEdgesOnCell, C.cellsOnCell,
-                                   a.minLC, a.maxLC, VNT, VNV, VME, ndrange=nC)
+                                   a.minLC, a.maxLC, VNT, VNV, VME, VFD, ndrange=nC)
     olt_fct_edge_flux!(backend, nthreads)(S.hoFlux, S.loFlux, tr, F, E.cellsOnEdge, E.dvEdge,
                                           T.nAdvCellsForEdge, T.advCellsForEdge, T.advCoefs,
                                           T.advCoefs3rd, T.advMaskHighOrder, T.coef3rd, a.minLEB,
@@ -302,9 +353,9 @@ function layered_tracer_hadv!(L, Tend, tr, h, Diag, Mesh, dt; nthreads=DEFAULT_N
     olt_fct_in_out!(backend, nthreads)(S.work, S.flxIn, S.flxOut, tr, h, S.hProvInv, S.loFlux,
                                        S.hoFlux, S.tracerMin, S.tracerMax, C.nEdgesOnCell,
                                        C.edgesOnCell, C.edgeSignOnCell, C.areaCell, dt, a.minLEB,
-                                       a.maxLET, a.minLC, a.maxLC, VNT, VNV, VME, ndrange=nC)
+                                       a.maxLET, a.minLC, a.maxLC, VNT, VNV, VME, VFD, ndrange=nC)
     olt_fct_rescale!(backend, nthreads)(S.hoFlux, S.flxIn, S.flxOut, E.cellsOnEdge, a.minLEB,
-                                        a.maxLET, VNT, VNV, ndrange=nE)
+                                        a.maxLET, VNT, VNV, S.loFlux, VFD, ndrange=nE)
     olt_fct_accumulate!(backend, nthreads)(tend, S.work, S.hoFlux, C.nEdgesOnCell, C.edgesOnCell,
                                            C.edgeSignOnCell, C.areaCell, a.minLEB, a.maxLET,
                                            a.minLC, a.maxLC, VNT, VNV, VME, ndrange=nC)

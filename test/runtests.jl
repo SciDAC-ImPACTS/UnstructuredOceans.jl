@@ -81,6 +81,8 @@ end
             include_isolated("enzyme/test_Enzyme_tracers.jl")
             include_isolated("enzyme/test_Enzyme_omega_layered.jl")
             include_isolated("enzyme/test_Enzyme_omega_planar.jl")
+            # optional derivative rules of the FCT limiters (Advection.FCTDerivative)
+            include_isolated("enzyme/test_Enzyme_fct_deriv.jl")
             include_isolated("enzyme/test_Enzyme_omega_column.jl")
             include_isolated("enzyme/test_Enzyme_omega_m5.jl")
             include_isolated("enzyme/test_Enzyme_omega_realistic.jl")

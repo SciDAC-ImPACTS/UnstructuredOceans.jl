@@ -1166,11 +1166,18 @@ function layered_tracer_tendency!(L::OmegaLayered, Tend, Prog, Diag, Mesh, dt;
             olv_vert_flux!(backend, column_wg(N + 1))(S.vertFlux, S.vertLoFlux, S.provTracers,
                                                       a.provH, a.wTr, c3, a.minLC, a.maxLC, VNT,
                                                       VN, Val(O), Val(true), ndrange=(N + 1, nC))
+            # Advection.FCTDerivative: Val(nothing) (Stock) is the kernels' default, so the
+            # stock launch is the former one; the apply pass needs the upwind flux only for
+            # the Band/Frozen sign rule
+            fd = get(o, :fctDeriv, nothing)
+            lox = fd === nothing ? () : (S.vertLoFlux,)
             olv_vert_fct_bounds!(backend, column_wg(N))(S.flxIn, S.flxOut, S.work, S.provTracers,
                                                         a.provH, a.wTr, S.vertFlux, S.vertLoFlux, dt,
-                                                        a.minLC, a.maxLC, VNT, VN, ndrange=(N, nC))
+                                                        a.minLC, a.maxLC, VNT, VN, Val(fd),
+                                                        ndrange=(N, nC))
             olv_vert_fct_apply!(backend, column_wg(N))(tend, S.flxIn, S.flxOut, S.work, S.vertFlux,
-                                                       a.minLC, a.maxLC, VNT, VN, ndrange=(N, nC))
+                                                       a.minLC, a.maxLC, VNT, VN, Val(fd), lox...;
+                                                       ndrange=(N, nC))
         else
             olv_vert_flux!(backend, column_wg(N + 1))(S.vertFlux, S.vertLoFlux, tr, h, a.wTr, c3,
                                                       a.minLC, a.maxLC, VNT, VN, Val(O),
@@ -1571,6 +1578,10 @@ function ocn_physics_layered(Config, Mesh)
             drag=drag, iTemp=Int(iTemp), iSalt=Int(iSalt), ke=ke, rayleigh=rayleigh,
             keepTend="NormalVelocityTend" in _layered_history_contents(Config))
     opts = merge(opts, copts)
+    # Advection.FCTDerivative (derivative rule of the FCT limiters; values unchanged). The key is
+    # added only when not Stock, so the stock options are exactly the former ones.
+    fctDeriv = TracerTendency.fct_deriv_option(A)
+    fctDeriv === nothing || (opts = merge(opts, (fctDeriv=fctDeriv,)))
     L = OmegaLayered(Config, Mesh, opts; nTracers=nT, eosParams=eosParams,
                      vmixParams=vmixParams, dragCoeff=dragCoeff, piston=piston,
                      colParams=cparams, rayleighCoeff=rayleighCoeff,
