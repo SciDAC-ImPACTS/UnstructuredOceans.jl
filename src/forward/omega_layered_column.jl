@@ -12,9 +12,11 @@
 #   ocn/VertMix.cpp                  KPP merge in computeVertMix
 # The kernels are in ocn/OmegaSfcForcing.jl and ocn/OmegaKPP.jl.
 #
-# Order of the tracer tendency terms (Tendencies::computeTracerTendenciesOnly):
-# horizontal advection, vertical advection, surface restoring, surface tracer
-# forcing (fills SurfaceTracerFlux), KPP non-local flux, penetrating shortwave.
+# Order of the tracer tendency terms (Tendencies::computeTracerTendenciesOnly,
+# Omega develop 0e560b5d30): horizontal advection, vertical advection, surface
+# restoring, surface tracer forcing (fills SurfaceTracerFlux), penetrating
+# shortwave (adds the shortwave absorbed above SurfaceBuoyancyDepth to
+# SurfaceTracerFlux when KPP is on), KPP non-local flux.
 # The thickness tendency adds the surface freshwater flux after the vertical
 # advection.
 
@@ -43,7 +45,9 @@ function layered_column_physics(O, T, names, nT, vmix, unsupported; hist_content
     sw = (NearIrFraction=_cfg_float(get(PS, "NearIrFraction", 0.58)),
           NearIrCoeff=_cfg_float(get(PS, "NearIrCoeff", 2.86)),
           RedFraction=_cfg_float(get(PS, "RedFraction", 0.21)),
-          BlueFraction=_cfg_float(get(PS, "BlueFraction", 0.21)))
+          BlueFraction=_cfg_float(get(PS, "BlueFraction", 0.21)),
+          SurfaceBuoyancyDepth=_cfg_float(get(get(get(O, "VertMix", Dict()), "KPP", Dict()),
+                                              "SurfaceBuoyancyDepth", 1.0)))
     check(abs(sw.NearIrFraction + sw.RedFraction + sw.BlueFraction - 1.0) > 1.0e-5,
           "PenetratingShortwaveTendency fractions do not sum to 1 (Omega aborts)")
     check(penSW && !sfcTracer,
@@ -58,7 +62,15 @@ function layered_column_physics(O, T, names, nT, vmix, unsupported; hist_content
     match = string(get(KP, "MatchTechnique", "SimpleShapes"))
     check(kpp && !(match in ("SimpleShapes", "MatchBoth")),
           "VertMix.KPP.MatchTechnique = $match (Omega aborts)")
-    langmuir = kpp && on("UseLangmuirTurbulence", KP; default=true)
+    # Omega develop (#718): UseLangmuirTurbulence defaults to false
+    langmuir = kpp && on("UseLangmuirTurbulence", KP; default=false)
+    # Omega develop (#747): shortwave absorbed above this depth (m) enters B0 and
+    # the non-local temperature flux (with PenetratingShortwaveTendency on)
+    sbd = _cfg_float(get(KP, "SurfaceBuoyancyDepth", 1.0))
+    check(kpp && !(sbd >= 0.0), "VertMix.KPP.SurfaceBuoyancyDepth < 0 (Omega aborts)")
+    # Omega develop (#734): river runoff spread over depth is not ported
+    RR = get(T, "RiverRunoffVerticalSpreading", Dict())
+    check(on("Enable", RR), "Tendencies.RiverRunoffVerticalSpreading.Enable")
     check(kppNonLocal && nT > 2,
           "KPP non-local flux of tracers other than Temperature/Salinity (SurfaceTracerFlux from forcing)")
     kppP = (CriticalRi=_cfg_float(get(KP, "CriticalBulkRichardsonNumber", 0.25)),
@@ -82,6 +94,9 @@ function layered_column_physics(O, T, names, nT, vmix, unsupported; hist_content
             # Forcing::readConfigOptions: TracerForcingFieldsEnabled
             trForcing=sfcThick || sfcTracer || penSW,
             kpp=kpp, kppNonLocal=kppNonLocal, kppTracerForcing=sfcTracer || nonLocalOn,
+            # KPPMix::Enabled (VertMix.KPP.Enable): the penetrating shortwave adds to
+            # SurfaceTracerFlux whenever the surface tracer forcing and KPP are on
+            kppSwFlux=sfcTracer && on("Enable", KP; default=true),
             kppMatch=match == "MatchBoth", kppLangmuir=langmuir,
             kppSmooth=on("UseOSBLSmoothing", KP; default=true),
             kppEnhanced=on("UseEnhancedDiffusion", KP; default=true),
@@ -140,9 +155,10 @@ function layered_column_arrays(Config, Mesh, o, params, nTracers, backend)
         kBlue .= _read_cell_field(swf, ("ExtinctionCoeffBlueCell",), nC)
     end
     sw = params === nothing ? (NearIrFraction=0.58, NearIrCoeff=2.86, RedFraction=0.21,
-                               BlueFraction=0.21) : params.sw
+                               BlueFraction=0.21, SurfaceBuoyancyDepth=1.0) : params.sw
     col = (sflux=dev(sflux), sfcTrFlux=z(max(nTracers, 1), nC), kRed=dev(kRed), kBlue=dev(kBlue),
-           swParams=dev([sw.NearIrFraction, sw.NearIrCoeff, sw.RedFraction, sw.BlueFraction]))
+           swParams=dev([sw.NearIrFraction, sw.NearIrCoeff, sw.RedFraction, sw.BlueFraction,
+                         sw.SurfaceBuoyancyDepth]))
     if get(o, :mld, false)
         refP = fill(OmegaSubmeso.ReferencePressureVal, N, nC)
         col = merge(col, (mlIdx=dev(zeros(Int32, nC)), mlDepth=z(nC), svDispML=z(N, nC),
@@ -208,15 +224,19 @@ function layered_column_tracer_terms!(L::OmegaLayered, Tend, Prog, Mesh;
     if get(o, :sfcTracer, false)
         OSF.sfc_tracer_forcing!(tend, a.sfcTrFlux, Prog.tracers[end], a.sflux, a.minLC, a.maxLC;
                                 iTemp=o.iTemp, iSalt=o.iSalt, teos10=o.eos === :teos10,
-                                include_shortwave=!o.penSW, nthreads)
+                                include_shortwave=!o.penSW, pMid=a.pMid,
+                                code=OmegaEos.eos_code(L.eos), nthreads)
+    end
+    # Omega develop: penetrating shortwave before the KPP non-local flux
+    if get(o, :penSW, false)
+        OSF.penetrating_shortwave!(tend, a.zInt, a.sflux, a.kRed, a.kBlue, a.swParams, a.minLC,
+                                   a.maxLC; iTemp=o.iTemp,
+                                   sfcTrFlux=get(o, :kppSwFlux, false) ? a.sfcTrFlux : nothing,
+                                   nthreads)
     end
     if get(o, :kppNonLocal, false)
         OmegaKPP.kpp_nonlocal_tendency!(tend, a.sfcTrFlux, a.kpp.nonLocal, a.minLC, a.maxLC;
                                         nthreads)
-    end
-    if get(o, :penSW, false)
-        OSF.penetrating_shortwave!(tend, a.zInt, a.sflux, a.kRed, a.kBlue, a.swParams, a.minLC,
-                                   a.maxLC; iTemp=o.iTemp, nthreads)
     end
     return nothing
 end
@@ -247,7 +267,8 @@ function layered_kpp_update!(L::OmegaLayered, Prog, Mesh; nthreads=DEFAULT_NTHRE
                          use_tracer_forcing=o.kppTracerForcing, langmuir=o.kppLangmuir,
                          smoothing=o.kppSmooth, enhanced=o.kppEnhanced, match_both=o.kppMatch,
                          full_ri_profile=o.kppFullRi, tie_tol=get(o, :kppTieTol, 0.0),
-                         top_fix=get(o, :kppTopFix, 0), nthreads)
+                         top_fix=get(o, :kppTopFix, 0), pen_sw=get(o, :penSW, false),
+                         kRed=a.kRed, kBlue=a.kBlue, swP=a.swParams, nthreads)
     return nothing
 end
 

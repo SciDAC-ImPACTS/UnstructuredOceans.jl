@@ -278,10 +278,13 @@ function ocn_timestep(dt,
     b = (1.0/6.0, 1.0/3.0, 1.0/3.0, 1.0/6.0)
     c = (0.0, 0.5, 0.5, 1.0)   # stage times t_n + c*dt (for time-dependent forcing)
     # Omega RungeKutta4Stepper: RKProj (projection interval of the vertical
-    # transport velocity's ALE term) and the accumulated stage time at which the
-    # velocity is prescribed (ForcingStageTime += RKA[stage]*dt)
+    # transport velocity's ALE term) and the stage time at which the velocity
+    # is prescribed
     proj = (0.5, 0.5, 1.0, 1.0)
-    cPrescribe = (0.0, 0.5, 1.0, 2.0)
+    # Omega develop (#715, 0e560b5d30): the provisional state of stage s is
+    # prescribed at the stage time t^n + RKC[s] dt (e17561c accumulated
+    # ForcingStageTime += RKA[s] dt, i.e. t^n + dt/2, t^n + dt, t^n + 2 dt)
+    cPrescribe = c
     stageTime = simTime === nothing ? nothing : similar(simTime)
     withTracers = tracerHorzAdv !== nothing
 

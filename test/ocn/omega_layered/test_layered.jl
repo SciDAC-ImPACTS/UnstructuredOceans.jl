@@ -16,7 +16,10 @@
 #   shortwave_manizza/       (Milestone 4) penetrating shortwave, three bands with
 #                            the Manizza extinction coefficients of Jerlov type 3,
 #                            linear EOS; 3 steps (record at 30 min)
-# `omega_record.nc` holds that record of Omega's output.nc. Also checks that
+# `omega_record.nc` holds that record of Omega's output.nc. The kpp_combined
+# records come from Omega develop 0e560b5d30 (same inputs): the KPP changes (#704,
+# non-local flux from the full surface tracer flux; #598, #705) changed them by up to 4e-3
+# relative from the e17561c records. Also checks that
 # unported Omega switches still raise errors.
 #
 #   julia --project=<repo>/examples <repo>/test/ocn/omega_layered/test_layered.jl

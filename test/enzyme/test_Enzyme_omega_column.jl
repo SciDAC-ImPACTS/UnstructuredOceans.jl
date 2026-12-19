@@ -134,7 +134,12 @@ const be = KA.CPU()
                                         teos10=teos, include_shortwave=sw)
                 wsum(w, out) + wsum(wf, sf)
             end
-            adfd("sfc_tracer_forcing! (teos=$teos, sw=$sw) wrt fluxes", x -> f(x, tr), F; rel=1e-2)
+            # FD step: default (1e-6 * max(|x|, 1e-3)), was rel=1e-2. Since Omega develop
+            # (PR #704, merge c649143021; guard PR #773) SurfaceTracerFlux holds the
+            # sea-ice meltwater enthalpy at the freezing CT of SeaIceSalt/SeaIceFreshWater,
+            # which is nonlinear in the ~1e-7 sea-ice salt flux; a 1e-5 step (100x the
+            # flux) gave max_rel_err 3.1e-2 there, the default step 1e-8 (AD unchanged).
+            adfd("sfc_tracer_forcing! (teos=$teos, sw=$sw) wrt fluxes", x -> f(x, tr), F)
             adfd("sfc_tracer_forcing! (teos=$teos, sw=$sw) wrt tracers", x -> f(F, x), tr)
         end
     end
@@ -288,13 +293,16 @@ let (mesh, Prog, Diag, Tend, L, integ, dt) = deepcopy(statek)
     end
 end
 
-# KPP's per-edge surface-layer average past a shallower neighbour's floor, where it
-# reads the neighbour's GeomZInterface below MaxLayerCell (Omega's fill value
-# 9.97e36, kept by compute_geom_z!): the neighbours of cell 1 are cut to 3
-# layers, so for the deep layers of cell 1 SurfaceLayerExtent * depth lies below
-# their floor. The forward and the reverse pass must stay finite, the fill value
-# must be what is read (the result differs from zeros there), and AD must match
-# FD w.r.t. velocity and temperature.
+# KPP's per-edge surface-layer average past a shallower neighbour's floor: the
+# neighbours of cell 1 are cut to 3 layers, so for the deep layers of cell 1
+# SurfaceLayerExtent * depth lies below their floor, where the neighbour's
+# GeomZInterface holds Omega's fill value 9.97e36 (kept by compute_geom_z!).
+# Omega e17561c read that fill value in the edge average; Omega develop
+# (PR #705, merge 2048be860e, commit b1cdb58924: KEdgeMax = min(K, KEMax))
+# stops the average at the edge bottom, so it is never read. The forward and the
+# reverse pass must stay finite, the result must not depend on what lies below
+# the floor (fill value or zeros give the same shear), and AD must match FD
+# w.r.t. velocity and temperature.
 @testset "Enzyme reverse vs FD: KPP past a shallower neighbour's floor (fill value)" begin
     (mesh, Prog, Diag, Tend, L, integ, dt) = deepcopy(statek)
     UOL.layered_init!(L, Prog, mesh, dt)
@@ -331,12 +339,14 @@ end
         return wsum(wd, K.diff) + wsum(wv, K.visc) + wsum(wr, K.riShear) + wsum(wo, K.osbl)
     end
     Kf() = deepcopy(K0)
-    # the fill value is read: zeros below the floor change the resolved shear of cell 1
+    # Omega develop (PR #705): nothing below the floor is read, so zeros there give
+    # the same resolved shear of cell 1 (at Omega e17561c the fill value was read and
+    # this test asserted Kfill.riShear[:, 1] != Kzero.riShear[:, 1])
     Kfill = Kf(); Lf(Kfill, Ct0, u0, zI, zM)
     z0 = copy(zI); z0[z0 .== UOL.OmegaConstants.FillValueReal] .= 0.0
     zm0 = copy(zM); zm0[zm0 .== UOL.OmegaConstants.FillValueReal] .= 0.0
     Kzero = Kf(); Lf(Kzero, Ct0, u0, z0, zm0)
-    @test Kfill.riShear[:, 1] != Kzero.riShear[:, 1]
+    @test Kfill.riShear == Kzero.riShear
     @test all(isfinite, Kfill.riShear) && all(isfinite, Kfill.diff) && all(isfinite, Kfill.osbl)
     dCt = zeros(size(Ct0)); du = zeros(size(u0)); dz = zeros(size(zI)); dzm = zeros(size(zM))
     autodiff(Reverse, Const(Lf), Active, Duplicated(Kf(), Enzyme.make_zero(K0)),

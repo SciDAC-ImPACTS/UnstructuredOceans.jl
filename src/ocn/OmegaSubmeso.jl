@@ -55,7 +55,8 @@ end
 
 @inline function shape_function(Z, H)
     Tmp = (2 * Z) / H + 1
-    v = (1 - Tmp * Tmp) * (1 + 5 * Tmp * Tmp / 21)
+    TmpSq = Tmp * Tmp                               # Math::pow<2> (Omega #598)
+    v = (1 - TmpSq) * (1 + 5 * TmpSq / 21)
     return 0.0 < v ? v : 0.0
 end
 
@@ -225,11 +226,12 @@ end
             MLD = min(mlDepth[c0], mlDepth[c1])
             TScale = ts[e]
             Ds = min(dcEdge[e], DsMax)
-            Lf1 = abs(gb) * MLD / (TScale * TScale)
+            # Omega develop (#598): |gb| MLD Math::pow<-2>(TScale), Math::pow<2>(MLD)
+            Lf1 = abs(gb) * MLD * (1.0 / (TScale * TScale))
             Lf2 = bv * MLD / TScale
             m12 = Lf1 < Lf2 ? Lf2 : Lf1
             Lf = LfMin < m12 ? m12 : LfMin
-            Factor = Ce * Ds / Lf * MLD * MLD * gb / TScale
+            Factor = Ce * Ds / Lf * (MLD * MLD) * gb / TScale
             for K in 1:N
                 if K >= kmin && K <= kmax
                     DZ = 0.5 * (zInt[K, c0] - zInt[K+1, c0] + zInt[K, c1] - zInt[K+1, c1])

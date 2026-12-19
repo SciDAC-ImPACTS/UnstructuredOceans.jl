@@ -51,7 +51,8 @@ using ..OmegaVertMix: shear_coeff, compute_grad_richardson!, smooth_121!
 # Kokkos::pow is the C library pow in Omega's CPU build (CUDA's on GPUs)
 using ..CLibm: libm_pow
 using ..OmegaEos: eos_alpha, eos_beta, eos_code, eos_coeffs, compute_specvol!
-using ..OmegaSfcForcing: sfc_heat_flux_without_mass_enthalpy
+using ..OmegaSfcForcing: sfc_heat_flux_without_mass_enthalpy,
+                         sfc_shortwave_transmission_below_depth
 
 export kpp_params, kpp_update!, compute_vert_mix_kpp!, kpp_nonlocal_tendency!
 
@@ -115,13 +116,15 @@ end
 @inline function shape_simple(Sigma)
     Sigma = _fmax(-1.0, _fmin(0.0, Sigma))
     SigmaMu = -Sigma
+    # Omega develop keeps this grouping in kppShapeMomentum/kppShapeScalar
+    # (only kppShapeMatched's Simple term uses Math::pow<2>, #598)
     return SigmaMu * (1.0 - SigmaMu) * (1.0 - SigmaMu)
 end
 
 @inline function shape_matched(Sigma, ShapeAtBase)
     Sigma = _fmax(-1.0, _fmin(0.0, Sigma))
     SigmaMu = -Sigma
-    Simple = SigmaMu * (1.0 - SigmaMu) * (1.0 - SigmaMu)
+    Simple = SigmaMu * ((1.0 - SigmaMu) * (1.0 - SigmaMu))   # Math::pow<2> (#598)
     Smooth = SigmaMu * SigmaMu * (3.0 - 2.0 * SigmaMu)
     return Simple + ShapeAtBase * Smooth
 end
@@ -191,7 +194,7 @@ end
     UStokes = _fmax(0.0, 0.016 * _fmax(0.0, Wind10m))
     La = sqrt(_fmax(MinUStar, UStar) / _fmax(MinStokesDrift, UStokes))
     LaInv = 1.0 / _fmax(0.5, La)
-    RL = sqrt(1.0 + 0.5 * LaInv * LaInv)
+    RL = sqrt(1.0 + 0.5 * (LaInv * LaInv))                  # Math::pow<2> (#598)
     return _fmin(2.0, _fmax(1.0, RL))
 end
 
@@ -220,7 +223,8 @@ end
 @kernel function kpp_sfc_forcing_kernel!(uStar, b0, stressZ, stressM, F,
                                          Ct, Sa, pMid, sv,
                                          eosCoeffs, minLC, code,
-                                         ::Val{N}, ::Val{UseTr}) where {N, UseTr}
+                                         ::Val{N}, ::Val{UseTr}, zInt, maxLC, kRed,
+                                         kBlue, swP, ::Val{PenSW}) where {N, UseTr, PenSW}
     c = @index(Global, Linear)
     @inbounds begin
         kt = minLC[c]
@@ -233,6 +237,16 @@ end
                 CtTop = Ct[kt, c]
                 PTopDb = pMid[kt, c] * Pa2Db
                 HeatFlux = sfc_heat_flux_without_mass_enthalpy(F, c, SaTop, PTopDb, code)
+                if PenSW
+                    # Omega develop (#747): only the shortwave absorbed above
+                    # SurfaceBuoyancyDepth (swP[5]) enters B0
+                    kb = maxLC[c]
+                    ColumnDepth = abs(zInt[kb+1, c] - zInt[kt, c])
+                    HeatFlux -= F[12, c] *
+                                sfc_shortwave_transmission_below_depth(swP[5], ColumnDepth, swP[1],
+                                                                       swP[2], swP[3], kRed[c],
+                                                                       swP[4], kBlue[c])
+                end
                 FreshWaterFlux = F[1, c] + F[2, c] + F[3, c] + F[4, c] + F[5, c] + F[6, c]
                 TempFlux = HeatFlux * (1.0 / (RhoSw * Cp0Sw))
                 SaltFlux = F[13, c] * (1.e3 / RhoSw) - FreshWaterFlux * SaTop / RhoSw
@@ -377,9 +391,13 @@ end
                                 e = edgesOnCell[J, c]
                                 jc = cellsOnCell[J, c]
                                 KEMax = Int(maxLET[e])
+                                # Omega PR #705 (b1cdb58924): the edge surface-layer average
+                                # stops at the edge bottom (KEdgeMax = min(K, KEMax)), so it
+                                # never reads ZInterface below the shallower cell's floor
+                                KEdgeMax = min(K, KEMax)
                                 SshEdge = 0.5 * (ssh[c] + ssh[jc])
                                 ks = KSurfE[J]; st = SumThickE[J]; su = SumUnE[J]; sv = SumVtE[J]
-                                while ks < K &&
+                                while ks < KEdgeMax &&
                                       (SshEdge - 0.5 * (zInt[ks+1, c] + zInt[ks+1, jc])) < SurfLayerDepth
                                     ks += 1
                                     KE = min(max(ks, Int(minLEB[e])), KEMax)
@@ -702,7 +720,9 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
                      zMid, ssh, mesh, minLC, maxLC, minLEB, maxLET, P, intDiff, intVisc;
                      use_tracer_forcing::Bool, langmuir::Bool, smoothing::Bool,
                      enhanced::Bool, match_both::Bool, full_ri_profile::Bool=false,
-                     tie_tol::Float64=0.0, top_fix::Int=0, nthreads=NTHREADS)
+                     tie_tol::Float64=0.0, top_fix::Int=0,
+                     pen_sw::Bool=false, kRed=nothing, kBlue=nothing, swP=nothing,
+                     nthreads=NTHREADS)
     backend = KA.get_backend(K.diff)
     N, nC = size(K.rho)
     nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge = mesh
@@ -715,6 +735,7 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
     kpp_sfc_forcing_kernel!(backend, nthreads)(K.uStar, K.b0, stressZ, stressM, F, Ct, Sa,
                                                pMid, sv, eos_coeffs(eos, sv), minLC,
                                                eos_code(eos), VN, Val(use_tracer_forcing),
+                                               zInt, maxLC, kRed, kBlue, swP, Val(pen_sw),
                                                ndrange=nC)
     # stage 1
     langmuir_kernel!(backend, nthreads)(K.lfac, K.iceFrac, K.uStar, K.wind, P, Val(langmuir),

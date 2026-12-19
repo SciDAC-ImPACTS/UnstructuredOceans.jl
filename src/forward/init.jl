@@ -135,7 +135,9 @@ function ocn_setup_mesh(Config::GlobalConfig; backend=KA.CPU())
         end
     end
 
+    # Omega computes the Coriolis parameter from latitude on spherical meshes
     h_mesh = read_horz_mesh(mesh_fp; backend=backend, momentumDel2=momentumDel2,
+                            sphere_coriolis=config_has(Config.namelist, "omega"),
                             momentumDel4=momentumDel4, del4DivFactor=del4DivFactor)
     # vertical coordinate: Omega reads it from its own stream (InitialVertCoord)
     vert_fp = config_has(Config.streams, "vert_coord") ?
