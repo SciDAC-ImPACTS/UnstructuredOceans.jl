@@ -121,9 +121,19 @@ end
                                     (0.34785484513745385737, 0.65214515486254614263,
                                      0.65214515486254614263, 0.34785484513745385737))
 
-"`linearReconSlope`: zero when the two mid pressures coincide (single-layer column)."
-@inline function linear_recon_slope(vlo, vhi, plo, phi)
-    dp = phi - plo
+"""
+    linear_recon_slope(vlo, vhi, plo, phi, same=false)
+
+`linearReconSlope`: `(vhi - vlo) / (phi - plo)`, zero when the two mid pressures
+coincide. `same` (`klo == khi`, a single-layer column) adds 1 to the
+denominator, which is then exactly 1 (`plo == phi`) over a numerator of exactly
+0: the same value 0, but the reverse pass never sees `0/0` (a select of
+`dp != 0` alone is folded by LLVM back into a division by the zero `dp`, and
+`0 * (1/0)` made the single-layer adjoint NaN). Elsewhere it adds `+0.0`, so the
+values are unchanged.
+"""
+@inline function linear_recon_slope(vlo, vhi, plo, phi, same::Bool=false)
+    dp = (phi - plo) + Float64(same)
     return dp != 0.0 ? (vhi - vlo) / dp : zero(dp)
 end
 
@@ -179,10 +189,13 @@ end
             if k >= kmin && k <= kmax
                 klo = k > kmin ? k - 1 : k
                 khi = k < kmax ? k + 1 : k
+                same = klo == khi
                 SlopeCt[k, iCell] = linear_recon_slope(Ct[klo, iCell], Ct[khi, iCell],
-                                                       PressureMid[klo, iCell], PressureMid[khi, iCell])
+                                                       PressureMid[klo, iCell], PressureMid[khi, iCell],
+                                                       same)
                 SlopeSa[k, iCell] = linear_recon_slope(Sa[klo, iCell], Sa[khi, iCell],
-                                                       PressureMid[klo, iCell], PressureMid[khi, iCell])
+                                                       PressureMid[klo, iCell], PressureMid[khi, iCell],
+                                                       same)
             end
         end
     end

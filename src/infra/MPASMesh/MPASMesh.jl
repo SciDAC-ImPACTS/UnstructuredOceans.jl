@@ -19,6 +19,7 @@ using Accessors
 using NCDatasets
 using StructArrays
 using KernelAbstractions 
+using ..CLibm: libm_sin, libm_cos, libm_acos, libm_asin, libm_atan2
 
 import Adapt
 

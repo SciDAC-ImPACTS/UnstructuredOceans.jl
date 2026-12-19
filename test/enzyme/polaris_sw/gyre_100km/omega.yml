@@ -7,6 +7,10 @@ Omega:
   TimeIntegration:
     CalendarType: No Leap
     TimeStepper: SplitExplicitRK2
+    # Julia only (Omega ignores it): run this one-layer config on the
+    # shallow-water split-explicit stepper this adjoint test is about, not on
+    # the Omega multilayer path the driver uses for one layer by default
+    ShallowWaterSplitExplicit: true
     TimeStep: 0000_00:08:20.000
     StartType: StartUp
     StartTime: 0001-01-01_00:00:00

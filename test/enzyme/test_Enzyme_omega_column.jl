@@ -288,6 +288,93 @@ let (mesh, Prog, Diag, Tend, L, integ, dt) = deepcopy(statek)
     end
 end
 
+# KPP's per-edge surface-layer average past a shallower neighbour's floor, where it
+# reads the neighbour's GeomZInterface below MaxLayerCell (Omega's fill value
+# 9.97e36, kept by compute_geom_z!): the neighbours of cell 1 are cut to 3
+# layers, so for the deep layers of cell 1 SurfaceLayerExtent * depth lies below
+# their floor. The forward and the reverse pass must stay finite, the fill value
+# must be what is read (the result differs from zeros there), and AD must match
+# FD w.r.t. velocity and temperature.
+@testset "Enzyme reverse vs FD: KPP past a shallower neighbour's floor (fill value)" begin
+    (mesh, Prog, Diag, Tend, L, integ, dt) = deepcopy(statek)
+    UOL.layered_init!(L, Prog, mesh, dt)
+    for _ in 1:6
+        UOL.layered_step!(L, dt, Prog, Diag, Tend, mesh, integ; simTime=zeros(1))
+    end
+    a = L.a; K0 = a.kpp
+    Ck = mesh.HorzMesh.PrimaryCells; Ek = mesh.HorzMesh.Edges
+    Nk = mesh.VertMesh.nVertLevels; nCk = Ck.nCells
+    kmesh = (Ck.nEdgesOnCell, Ck.edgesOnCell, Ck.cellsOnCell, Ck.areaCell, Ek.dcEdge, Ek.dvEdge)
+    VC = UOL.OmegaVertCoord
+    kcut = 3
+    nbrs = [j for j in Ck.cellsOnCell[1:Ck.nEdgesOnCell[1], 1] if 1 <= j <= nCk && j != 1]
+    mx = copy(a.maxLC); bd = copy(a.botDepth)
+    for j in nbrs
+        mx[j] = kcut
+        bd[j] = -a.zInt[kcut+1, j]      # same z for the kept layers
+    end
+    h = Prog.layerThickness[end]
+    zI = similar(a.zInt); zM = similar(a.zMid); ssh = similar(a.sshCell)
+    VC.compute_geom_z!(zI, zM, ssh, h, a.sv, bd, a.minLC, mx)
+    @test all(zI[kcut+2:end, nbrs] .== UOL.OmegaConstants.FillValueReal)
+    _, minLEB, maxLET, _ = VC.edge_layer_ranges(Ek.cellsOnEdge, a.minLC, mx, Nk)
+    Ct0 = copy(Prog.tracers[end][1, :, :]); Sa0 = copy(Prog.tracers[end][2, :, :])
+    u0 = copy(Prog.normalVelocity[end]); vt0 = copy(K0.vt); F0 = copy(a.sflux)
+    wd = randn(rng, Nk + 1, nCk); wv = randn(rng, Nk + 1, nCk); wr = randn(rng, Nk + 1, nCk)
+    wo = randn(rng, nCk)
+    function Lf(K, Ct, u, zInt, zMid)
+        KPP.kpp_update!(K, L.eos, Ct, Sa0, u, vt0, F0, K0.stressZ, K0.stressM, a.pMid, a.sfcP,
+                        a.sv, a.bvf, zInt, zMid, ssh, kmesh, a.minLC, mx, minLEB, maxLET, K0.P,
+                        K0.intDiff .+ 1e-4, K0.intVisc .+ 1e-3; use_tracer_forcing=true,
+                        langmuir=false, smoothing=true, enhanced=true, match_both=true,
+                        full_ri_profile=true)
+        return wsum(wd, K.diff) + wsum(wv, K.visc) + wsum(wr, K.riShear) + wsum(wo, K.osbl)
+    end
+    Kf() = deepcopy(K0)
+    # the fill value is read: zeros below the floor change the resolved shear of cell 1
+    Kfill = Kf(); Lf(Kfill, Ct0, u0, zI, zM)
+    z0 = copy(zI); z0[z0 .== UOL.OmegaConstants.FillValueReal] .= 0.0
+    zm0 = copy(zM); zm0[zm0 .== UOL.OmegaConstants.FillValueReal] .= 0.0
+    Kzero = Kf(); Lf(Kzero, Ct0, u0, z0, zm0)
+    @test Kfill.riShear[:, 1] != Kzero.riShear[:, 1]
+    @test all(isfinite, Kfill.riShear) && all(isfinite, Kfill.diff) && all(isfinite, Kfill.osbl)
+    dCt = zeros(size(Ct0)); du = zeros(size(u0)); dz = zeros(size(zI)); dzm = zeros(size(zM))
+    autodiff(Reverse, Const(Lf), Active, Duplicated(Kf(), Enzyme.make_zero(K0)),
+             Duplicated(Ct0, dCt), Duplicated(u0, du), Duplicated(copy(zI), dz), Duplicated(copy(zM), dzm))
+    @test all(isfinite, dCt) && all(isfinite, du) && all(isfinite, dz) && all(isfinite, dzm)
+    fd_check("kpp_update! past a shallower floor wrt velocity", x -> Lf(Kf(), Ct0, x, zI, zM), u0, du;
+             tol=1e-5)
+    fd_check("kpp_update! past a shallower floor wrt temperature", x -> Lf(Kf(), x, u0, zI, zM), Ct0,
+             dCt; tol=1e-5)
+end
+
+# CLibm.libm_pow (the C library pow, as Kokkos::pow in Omega's CPU build) in the
+# shear-mixing coefficient and the KPP powers: its Enzyme rule (UnstructuredOceansEnzymeExt)
+# against central FD, reverse and forward mode, w.r.t. both arguments.
+@testset "Enzyme vs FD: C library pow (shear mixing, KPP)" begin
+    CL = UOL.CLibm
+    sc = UOL.OmegaVertMix.shear_coeff
+    for (x, y) in ((0.37, 3.0), (2.5, 0.25), (7.0, 1.0 / 3.0), (1e-6, 1.0 / 3.0))
+        hx = 1e-6 * x; hy = 1e-6
+        ex = (CL.libm_pow(x + hx, y) - CL.libm_pow(x - hx, y)) / (2hx)
+        ey = (CL.libm_pow(x, y + hy) - CL.libm_pow(x, y - hy)) / (2hy)
+        gx, gy = autodiff(Reverse, CL.libm_pow, Active, Active(x), Active(y))[1]
+        fx = autodiff(Forward, CL.libm_pow, Duplicated(x, 1.0), Const(y))[1]
+        fy = autodiff(Forward, CL.libm_pow, Const(x), Duplicated(y, 1.0))[1]
+        @test gx ≈ ex rtol = 1e-6
+        @test fx ≈ ex rtol = 1e-6
+        @test gy ≈ ey rtol = 1e-6
+        @test fy ≈ ey rtol = 1e-6
+    end
+    # d/dy at x = 0 (KPP max(0, w^3)^(1/3)) is 0, not 0 * log(0) = NaN
+    @test autodiff(Reverse, CL.libm_pow, Active, Const(0.0), Active(1.0 / 3.0))[1][2] == 0.0
+    for ri in (0.05, 0.1, 0.2)
+        g = autodiff(Reverse, sc, Active, Active(ri), Const(5e-3), Const(0.25), Const(3.0))[1][1]
+        e = (sc(ri + 1e-7, 5e-3, 0.25, 3.0) - sc(ri - 1e-7, 5e-3, 0.25, 3.0)) / 2e-7
+        @test g ≈ e rtol = 1e-6
+    end
+end
+
 # ---------------------------------------------------------------------------
 # whole steps
 # ---------------------------------------------------------------------------

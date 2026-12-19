@@ -51,28 +51,32 @@ end
     # get inverse cell area
     @inbounds invArea = 1. / areaCell[iCell]
 
-    # Static bound `maxEdges` (a compile-time `Val`) instead of the runtime
-    # `nEdgesOnCell[iCell]`: keeps Enzyme's reverse tape in registers rather than a
-    # per-thread device `malloc` (serialized global lock) that dominates the GPU
-    # adjoint. Padded slots have edgesOnCell == 0; a STRUCTURED `if` (not `continue`)
-    # skips them — under Enzyme reverse a `continue` is mis-replayed and scatters into
-    # index 0 (wrong gradient / OOB), per the Coriolis and CurlOnVertex guards.
-    @inbounds for i in 1:maxEdges
-        @inbounds iEdge = edgesOnCell[i,iCell]
-        if iEdge != 0
-            # dvEdge[iEdge], edgeSignOnCell[i,iCell] and invArea are all invariant in k:
-            # fold them into one per-edge coefficient so the vertical loop is a single
-            # load (thicknessFlux) + FMA per level instead of three loads and three
-            # multiplies.
-            @inbounds coef = dvEdge[iEdge] * edgeSignOnCell[i,iCell] * invArea
-            # Static vertical bound (compile-time `Val`) + `k <= nLevels` guard so BOTH
-            # loops are statically sized and Enzyme's tape stays in registers.
-            @inbounds nLevels = maxLevelEdgeTop[iEdge]
-            @inbounds for k in 1:nVertLevels
-                if k <= nLevels
-                    tendency[k,iCell] += thicknessFlux[k,iEdge] * coef
-                end
+    # Edge loop unrolled at compile time over the static `maxEdges` (static_foreach),
+    # padded slots (edgesOnCell == 0) skipped by a structured `if`. A `for i in
+    # 1:maxEdges` loop is only fully unrolled by LLVM for small maxEdges (6 on the
+    # hexagonal/icosahedral meshes); with maxEdges = 8 (QU meshes) it stayed a loop and
+    # Enzyme's augmented forward kernel device-malloc'd its cache in every thread.
+    # Same operations in the same order as the loop: for each slot i, coef =
+    # dvEdge * edgeSignOnCell * invArea, then tendency[k,iCell] += thicknessFlux * coef.
+    static_foreach(thickness_flux_div_edge!, Val(maxEdges), iCell, invArea, tendency,
+                   thicknessFlux, edgesOnCell, maxLevelEdgeTop, edgeSignOnCell, dvEdge,
+                   Val(nVertLevels))
+end
+
+# Edge slot i of cell iCell in thicknessFluxDivOnCell! (unrolled by static_foreach;
+# every array is an argument, see static_foreach).
+@inline function thickness_flux_div_edge!(i, iCell, invArea, tendency, thicknessFlux,
+                                          edgesOnCell, maxLevelEdgeTop, edgeSignOnCell,
+                                          dvEdge, ::Val{nVertLevels}) where {nVertLevels}
+    @inbounds iEdge = edgesOnCell[i,iCell]
+    if iEdge != 0
+        @inbounds coef = dvEdge[iEdge] * edgeSignOnCell[i,iCell] * invArea
+        @inbounds nLevels = maxLevelEdgeTop[iEdge]
+        @inbounds for k in 1:nVertLevels
+            if k <= nLevels
+                tendency[k,iCell] += thicknessFlux[k,iEdge] * coef
             end
         end
     end
+    return nothing
 end

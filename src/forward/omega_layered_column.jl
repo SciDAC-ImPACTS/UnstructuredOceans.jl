@@ -67,6 +67,11 @@ function layered_column_physics(O, T, names, nT, vmix, unsupported; hist_content
             IceFracThreshMinOSBL=_cfg_float(get(KP, "IceFractionThresholdForMinimumOSBL", 0.15)),
             MinOSBLUnderSeaIce=_cfg_float(get(KP, "MinimumOSBLUnderSeaIce", 5.0)))
 
+    kppTieTol = _cfg_float(get(KP, "OSBLIndexTieTolerance", 0.0))
+    kppTopFix = Int(get(KP, "TopBuoyancyJumpFix", 0))
+    check(!(kppTieTol >= 0.0), "VertMix.KPP.OSBLIndexTieTolerance < 0")
+    check(!(kppTopFix in (0, 1, 2)), "VertMix.KPP.TopBuoyancyJumpFix not in (0, 1, 2)")
+
     # submesoscale eddies (mixed-layer eddy) parameterization
     SM = get(O, "Submeso", Dict())
     submeso = on("Enable", SM)
@@ -81,6 +86,10 @@ function layered_column_physics(O, T, names, nT, vmix, unsupported; hist_content
             kppSmooth=on("UseOSBLSmoothing", KP; default=true),
             kppEnhanced=on("UseEnhancedDiffusion", KP; default=true),
             kppFullRi=on("DebugDiagnostics", KP),
+            # not in Omega e17561c, off by default (see OmegaKPP.kpp_update!):
+            # OSBL index tie tolerance in m (Omega issue draft 01) and top-level
+            # buoyancy jump exactly 0 (draft 03; 0 off, 1 or 2)
+            kppTieTol=kppTieTol, kppTopFix=kppTopFix,
             # the mixed-layer depth (MixedLayerAuxVars) is computed for the
             # submeso parameterization or when the History stream writes it
             submeso=submeso, mld=submeso || ("DenMixLayerDepth" in hist_contents),
@@ -237,7 +246,8 @@ function layered_kpp_update!(L::OmegaLayered, Prog, Mesh; nthreads=DEFAULT_NTHRE
                          a.minLC, a.maxLC, a.minLEB, a.maxLET, K.P, K.intDiff, K.intVisc;
                          use_tracer_forcing=o.kppTracerForcing, langmuir=o.kppLangmuir,
                          smoothing=o.kppSmooth, enhanced=o.kppEnhanced, match_both=o.kppMatch,
-                         full_ri_profile=o.kppFullRi, nthreads)
+                         full_ri_profile=o.kppFullRi, tie_tol=get(o, :kppTieTol, 0.0),
+                         top_fix=get(o, :kppTopFix, 0), nthreads)
     return nothing
 end
 

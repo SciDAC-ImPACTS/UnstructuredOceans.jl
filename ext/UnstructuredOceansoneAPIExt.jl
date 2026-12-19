@@ -49,4 +49,9 @@ UnstructuredOceans.on_architecture(::oneAPIGPU, a::StepRangeLen) = a
 UnstructuredOceans.set_ad_device_heap!(::oneAPIGPU; bytes::Integer = 512 * 1024 * 1024) = nothing
 UnstructuredOceans.set_ad_device_heap!(::oneAPIBackend; bytes::Integer = 512 * 1024 * 1024) = nothing
 
+# In device code, the C library pow of the CPU kernels (CLibm.libm_pow) is the
+# device library's pow (the CPU-only C call cannot run on the device).
+Base.Experimental.@overlay oneAPI.method_table UnstructuredOceans.CLibm.libm_pow(
+    x::Float64, y::Float64) = x^y
+
 end # module UnstructuredOceansoneAPIExt

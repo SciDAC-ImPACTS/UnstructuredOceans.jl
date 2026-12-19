@@ -48,6 +48,8 @@ using KernelAbstractions
 const KA = KernelAbstractions
 using ..OmegaConstants
 using ..OmegaVertMix: shear_coeff, compute_grad_richardson!, smooth_121!
+# Kokkos::pow is the C library pow in Omega's CPU build (CUDA's on GPUs)
+using ..CLibm: libm_pow
 using ..OmegaEos: eos_alpha, eos_beta, eos_code, eos_coeffs, compute_specvol!
 using ..OmegaSfcForcing: sfc_heat_flux_without_mass_enthalpy
 
@@ -94,9 +96,9 @@ kpp_params(; CriticalRi=0.25, SurfaceLayerExtent=0.1, IceFracThreshLangmuir=0.05
     if Zeta >= 0.0
         return 1.0 / (1.0 + 5.0 * Zeta)
     elseif Zeta >= ZetaM
-        return (1.0 - 16.0 * Zeta)^0.25
+        return libm_pow(1.0 - 16.0 * Zeta, 0.25)
     else
-        return (AMoM - CMoM * Zeta)^(1.0 / 3.0)
+        return libm_pow(AMoM - CMoM * Zeta, 1.0 / 3.0)
     end
 end
 
@@ -106,7 +108,7 @@ end
     elseif Zeta >= ZetaS
         return sqrt(1.0 - 16.0 * Zeta)
     else
-        return (AMoS - CMoS * Zeta)^(1.0 / 3.0)
+        return libm_pow(AMoS - CMoS * Zeta, 1.0 / 3.0)
     end
 end
 
@@ -139,13 +141,13 @@ end
     elseif BuoyFlux < 0.0
         WM3 = -CMoM * SigmaLoc * HOBL * VonKar * BuoyFlux
         WS3 = -CMoS * SigmaLoc * HOBL * VonKar * BuoyFlux
-        WMTurb = VonKar * _kmax(0.0, WM3)^(1.0 / 3.0)
-        WSTurb = VonKar * _kmax(0.0, WS3)^(1.0 / 3.0)
+        WMTurb = VonKar * libm_pow(_kmax(0.0, WM3), 1.0 / 3.0)
+        WSTurb = VonKar * libm_pow(_kmax(0.0, WS3), 1.0 / 3.0)
     end
     return WMTurb, WSTurb
 end
 
-@inline nonlocal_cs(SLE) = 10.0 * VonKar * (CMoS * VonKar * SLE)^(1.0 / 3.0)
+@inline nonlocal_cs(SLE) = 10.0 * VonKar * libm_pow(CMoS * VonKar * SLE, 1.0 / 3.0)
 
 @inline function clamp_osbl(d, dmin, dmax, ice, dice)
     d = _fmax(d, dmin)
@@ -155,15 +157,25 @@ end
     return _fmin(d, dmax)
 end
 
-"kppOSBLIndex: the layer whose interfaces bracket the OSBL depth (else KMax)"
-@inline function osbl_index(zInt, c, kmin, kmax, Ssh, d, ::Val{N}) where {N}
+"""
+    osbl_index(zInt, c, kmin, kmax, Ssh, d, Val(N)[, Val(Tol)])
+
+kppOSBLIndex: the layer whose interfaces bracket the OSBL depth (else KMax).
+With `Tol > 0` (option `VertMix.KPP.OSBLIndexTieTolerance`, Omega issue draft 01,
+off by default) a depth within `Tol` (m) of an interface is assigned to the layer
+above it: `d >= za - Tol && d <= zb + Tol`, the first (shallowest) such layer, as
+the tested Omega patch `kppOSBLIndexTol`. `Tol` is a compile-time constant; with
+`Tol == 0` the test is Omega e17561c's.
+"""
+@inline function osbl_index(zInt, c, kmin, kmax, Ssh, d, ::Val{N}, ::Val{Tol}=Val(0.0)) where {N, Tol}
     res = kmax
     found = false
     for k in 1:N
         if k >= kmin && k < kmax && !found
             za = Ssh - zInt[k, c]
             zb = Ssh - zInt[k+1, c]
-            if d >= za && d <= zb
+            hit = Tol > 0.0 ? (d >= za - Tol && d <= zb + Tol) : (d >= za && d <= zb)
+            if hit
                 res = k
                 found = true
             end
@@ -271,7 +283,8 @@ end
                                      bvf, iceFrac, lfac, zInt,
                                      zMid, ssh, meshc, minLC, maxLC,
                                      minLEB, maxLET, P,
-                                     ::Val{N}, ::Val{ME}, ::Val{Full}) where {N, ME, Full}
+                                     ::Val{N}, ::Val{ME}, ::Val{Full},
+                                     ::Val{Tol}=Val(0.0), ::Val{TopFix}=Val(0)) where {N, ME, Full, Tol, TopFix}
     c = @index(Global, Linear)
     nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge = meshc
     @inbounds begin
@@ -314,6 +327,10 @@ end
             ThickTop = abs(zInt[KMin+1, c] - zInt[KMin, c])
             SumThickness = ThickTop
             SumRho = rho[KMin, c] * SumThickness
+            # TopFix == 2 (Omega issue draft 03, anomaly form): surface-layer density
+            # accumulated as an anomaly from the top value, so the top-level jump is 0
+            RhoTop = rho[KMin, c]
+            SumDRho = 0.0
 
             # per-edge surface-layer velocity averages
             KSurfE = ntuple(_ -> 0, Val(ME))
@@ -351,6 +368,9 @@ end
                             DZ = abs(zInt[KSurfaceAvg+1, c] - zInt[KSurfaceAvg, c])
                             SumThickness += DZ
                             SumRho += rho[KSA, c] * DZ
+                            if TopFix == 2
+                                SumDRho += (rho[KSA, c] - RhoTop) * DZ
+                            end
                         end
                         for J in 1:ME
                             if J <= NEdges && valid[J]
@@ -381,6 +401,11 @@ end
                         RhoAvgSurf = SumRho * InvSumThickness
                         RhoK = rho[K, c]
                         DeltaRho = RhoK - RhoAvgSurf
+                        if TopFix == 1 && K == KMin
+                            DeltaRho = 0.0                 # issue draft 03, form 1
+                        elseif TopFix == 2
+                            DeltaRho = (RhoK - RhoTop) - SumDRho * InvSumThickness
+                        end
                         DeltaB = Gravity * DeltaRho / RhoSw
                         bJump[KInt, c] = DeltaB
 
@@ -412,7 +437,7 @@ end
                             WTurb = VonKar * UStar * phi_inv_scalar(Zeta)
                         elseif BuoyFluxEff < 0.0
                             WS3 = -CMoS * SLE * ZDepth * VonKar * BuoyFluxEff
-                            WTurb = VonKar * _kmax(WS3, 0.0)^(1.0 / 3.0)
+                            WTurb = VonKar * libm_pow(_kmax(WS3, 0.0), 1.0 / 3.0)
                         end
 
                         NInt = sqrt(_kmax(0.0, bvf[KInt, c]))
@@ -498,7 +523,7 @@ end
             MaxOBLDepth = Ssh - zMid[KMax, c]
             OBLDepth = clamp_osbl(OBLDepth, TopLayerThickness, MaxOBLDepth, IceFrac > P[4], P[5])
             osbl[c] = OBLDepth
-            osblIdx[c] = osbl_index(zInt, c, KMin, KMax, Ssh, OBLDepth, Val(N))
+            osblIdx[c] = osbl_index(zInt, c, KMin, KMax, Ssh, OBLDepth, Val(N), Val(Tol))
         end
     end
 end
@@ -532,7 +557,8 @@ end
 end
 
 @kernel function osbl_commit_kernel!(osbl, osblIdx, smooth, zInt, zMid,
-                                     ssh, minLC, maxLC, ::Val{N}) where {N}
+                                     ssh, minLC, maxLC, ::Val{N},
+                                     ::Val{Tol}=Val(0.0)) where {N, Tol}
     c = @index(Global, Linear)
     @inbounds begin
         KMin = Int(minLC[c]); KMax = Int(maxLC[c])
@@ -542,7 +568,7 @@ end
             MaxOBLDepth = Ssh - zMid[KMax, c]
             v = clamp_osbl(smooth[c], TopLayerThickness, MaxOBLDepth, false, 0.0)
             osbl[c] = v
-            osblIdx[c] = osbl_index(zInt, c, KMin, KMax, Ssh, v, Val(N))
+            osblIdx[c] = osbl_index(zInt, c, KMin, KMax, Ssh, v, Val(N), Val(Tol))
         end
     end
 end
@@ -652,7 +678,7 @@ end
     kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv, bvf, zInt,
                 zMid, ssh, mesh, minLC, maxLC, minLEB, maxLET, P, intDiff, intVisc;
                 use_tracer_forcing, langmuir, smoothing, enhanced, match_both,
-                full_ri_profile)
+                full_ri_profile, tie_tol=0.0, top_fix=0)
 
 KPPMix::update for every cell. `K` is the named tuple of KPP arrays (see
 `kpp_arrays`): `osbl, osblIdx, diff, visc, nonLocal, riBulk, riShear, vt2,
@@ -661,12 +687,22 @@ bJump, wTurb, rho, uStar, b0, refP, svDisp, lfac, smooth, iceFrac, wind`.
 `OmegaSfcForcing` (ignored unless `use_tracer_forcing`), `vt` the tangential
 velocity, `P` the device parameters of [`kpp_params`](@ref), and
 `mesh = (nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge)`.
+
+Two options that are not in Omega e17561c (both off by default, then the result is
+Omega e17561c's bit for bit; both compile-time constants, so no run-time branch):
+- `tie_tol` (m, yaml `VertMix.KPP.OSBLIndexTieTolerance`): tolerance of the OSBL
+  index test in the search and the commit (Omega issue draft 01); see [`osbl_index`](@ref).
+- `top_fix` (yaml `VertMix.KPP.TopBuoyancyJumpFix`): buoyancy jump at the top level
+  exactly 0 (Omega issue draft 03). 1: `DeltaRho = 0` at `K == KMin`; 2: surface-layer
+  density average accumulated as an anomaly from the top density,
+  `DeltaRho = (RhoK - RhoTop) - sum((rho_k - RhoTop) h_k) / sum(h_k)` (the form used
+  for the issue's tested numbers).
 """
 function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv, bvf, zInt,
                      zMid, ssh, mesh, minLC, maxLC, minLEB, maxLET, P, intDiff, intVisc;
                      use_tracer_forcing::Bool, langmuir::Bool, smoothing::Bool,
                      enhanced::Bool, match_both::Bool, full_ri_profile::Bool=false,
-                     nthreads=NTHREADS)
+                     tie_tol::Float64=0.0, top_fix::Int=0, nthreads=NTHREADS)
     backend = KA.get_backend(K.diff)
     N, nC = size(K.rho)
     nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge = mesh
@@ -689,12 +725,12 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
                                            K.rho, u, vt, K.uStar, K.b0, bvf, K.iceFrac, K.lfac,
                                            zInt, zMid, ssh, mesh, minLC, maxLC,
                                            minLEB, maxLET, P, VN, VME, Val(full_ri_profile),
-                                           ndrange=nC)
+                                           Val(tie_tol), Val(top_fix), ndrange=nC)
     if smoothing
         osbl_smooth_kernel!(backend, nthreads)(K.smooth, K.osbl, nEdgesOnCell, cellsOnCell,
                                                areaCell, VME, ndrange=nC)
         osbl_commit_kernel!(backend, nthreads)(K.osbl, K.osblIdx, K.smooth, zInt, zMid, ssh,
-                                               minLC, maxLC, VN, ndrange=nC)
+                                               minLC, maxLC, VN, Val(tie_tol), ndrange=nC)
     end
     # stage 2 (interior coefficients are used only by MatchBoth, as Omega)
     coeffs_kernel!(backend, nthreads)(K.diff, K.visc, K.nonLocal, K.wTurb, K.osbl, K.osblIdx,

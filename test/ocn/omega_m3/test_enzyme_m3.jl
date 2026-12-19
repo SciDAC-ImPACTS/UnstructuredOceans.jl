@@ -122,6 +122,9 @@ rng = MersenneTwister(11)
         h = 5 .+ 5 .* rand(rng, N, nC); ps = [0.0, 1e4, 3e3]; bd = [100.0, 90.0, 60.0]
         sv = (1 / OC.RhoSw) .* (1 .+ 1e-3 .* randn(rng, N, nC))
         wp = randn(rng, N, nC); wz = randn(rng, N, nC); wt = randn(rng, N, nC)
+        # zM outside [kmin, kmax] holds Omega's fill value (constant); weight only the
+        # active layers so the FD of L is not lost in round-off of 1e37-sized terms
+        wz .*= [kmin[c] <= k <= kmax[c] for k in 1:N, c in 1:nC]
         href = fill(7.0, N, nC); mw = collect(range(1.0, 0.2; length=N))
         function L_vc(pI, pM, zI, zM, ssh, tgt, h, sv, ps)
             VC.compute_pressure!(pI, pM, h, ps, kmin, kmax)

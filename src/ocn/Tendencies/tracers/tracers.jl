@@ -22,7 +22,11 @@ module TracerTendency
 # These are differentiated piecewise (the derivative of the branch that is
 # active), which is what Enzyme does for them; at the switching points
 # (e.g. a scale factor exactly at 0 or 1, a zero flux) the derivative is
-# one-sided.
+# one-sided. Two switching points of the horizontal FCT limiter are given a
+# deterministic derivative that does not depend on round-off (values unchanged,
+# bitwise; see `fct_redirect`, `fct_factor`): ties in the local max/min of a cell
+# (Enzyme would pick an operand by its position: max -> first, min -> second) and
+# limiter factors within FCT_FACTOR_TOL of 0 or 1.
 
 export compute_tracer_tendency!, HorzTracerAdvection, NoHorzTracerAdv, StdHorzTracerAdv,
        FCTHorzTracerAdv, VertTracerAdvection, NoVertTracerAdv, StdVertTracerAdv,
@@ -35,6 +39,9 @@ using UnstructuredOceans: TendencyVars, PrognosticVars, DiagnosticVars, Mesh, DE
 
 const KA = KernelAbstractions
 const FCT_EPS = 1.0e-10   # Omega TracerHorzAdvOnCell::Eps and VertAdv::Eps
+# derivative-only tolerances of the horizontal FCT limiter (values are not affected)
+const FCT_TIE_REL = 1.0e-12     # candidates within FCT_TIE_REL |max| of the local max/min tie
+const FCT_FACTOR_TOL = 1.0e-6   # a limiter factor this close to 0 or 1 counts as clamped
 
 """Horizontal tracer advection scheme (compile-time choice)."""
 abstract type HorzTracerAdvection end
@@ -302,10 +309,46 @@ end
     @inbounds lo = tr[l, k, c]
     hi = lo
     hi, lo = static_reduce(fct_minmax_term, (hi, lo), Val(ME), l, c, k, nE, tr, cellsOnCell)
-    @inbounds tmin[l, k, c] = lo
-    @inbounds tmax[l, k, c] = hi
+    # derivative at ties: the mean of the tied candidates (values unchanged)
+    @inbounds t0 = tr[l, k, c]
+    τh = FCT_TIE_REL * abs(hi); τl = FCT_TIE_REL * abs(lo)
+    th = abs(t0 - hi) <= τh; tl = abs(t0 - lo) <= τl
+    acc = (ifelse(th, t0, 0.0), ifelse(th, 1.0, 0.0), ifelse(tl, t0, 0.0), ifelse(tl, 1.0, 0.0))
+    sh, nh, sl, nl = static_reduce(fct_tie_term, acc, Val(ME), l, c, k, nE, tr, cellsOnCell,
+                                   hi, lo, τh, τl)
+    @inbounds tmin[l, k, c] = fct_redirect(lo, sl / nl)
+    @inbounds tmax[l, k, c] = fct_redirect(hi, sh / nh)
     return nothing
 end
+
+@inline function fct_tie_term(i, acc, l, c, k, nE, tr, cellsOnCell, hi, lo, τh, τl)
+    sh, nh, sl, nl = acc
+    @inbounds cc = cellsOnCell[i, c]
+    if i <= nE && cc != 0
+        @inbounds v = tr[l, k, cc]
+        th = abs(v - hi) <= τh; tl = abs(v - lo) <= τl
+        sh += ifelse(th, v, 0.0); nh += ifelse(th, 1.0, 0.0)
+        sl += ifelse(tl, v, 0.0); nl += ifelse(tl, 1.0, 0.0)
+    end
+    return (sh, nh, sl, nl)
+end
+
+# The identity, declared inactive for Enzyme in UnstructuredOceansEnzymeExt
+# (EnzymeRules.inactive): a stop-gradient. @noinline so that the rule applies
+# (Enzyme.ignore_derivatives is the identity inside GPU kernels with Enzyme 0.13.221).
+@noinline fct_nodiff(x) = x
+
+# The value x with the derivative of a (a = x up to the tie tolerance): x + (a - a),
+# the a's that are subtracted carrying no derivative. A zero x is returned as is
+# (x + 0.0 would turn -0.0 into +0.0). The value is x bitwise.
+@inline fct_redirect(x, a) = ifelse(iszero(x), x, fct_nodiff(x) + (a - fct_nodiff(a)))
+
+# A limiter factor min(1, max(0, s)); its derivative is zero where s is within
+# FCT_FACTOR_TOL of 0 or 1 or beyond (clamped). Near-flat fields give
+# s = round-off / (round-off + FCT_EPS), whose derivative ~ 1/FCT_EPS would
+# otherwise be switched on or off by the sign of the round-off.
+@inline fct_factor(s) = (v = min(1.0, max(0.0, s));
+                         ifelse((s <= FCT_FACTOR_TOL) | (s >= 1.0 - FCT_FACTOR_TOL), fct_nodiff(v), v))
 
 @inline function fct_minmax_term(i, acc, l, c, k, nE, tr, cellsOnCell)
     hi, lo = acc
@@ -394,8 +437,8 @@ end
         sIn = (tmax[l, k, c] - tUp) / (tMaxNew - tUp + FCT_EPS)
         sOut = (tUp - tmin[l, k, c]) / (tUp - tMinNew + FCT_EPS)
         work[l, k, c] = wt
-        flxIn[l, k, c] = min(1.0, max(0.0, sIn))
-        flxOut[l, k, c] = min(1.0, max(0.0, sOut))
+        flxIn[l, k, c] = fct_factor(sIn)
+        flxOut[l, k, c] = fct_factor(sOut)
     end
     return nothing
 end

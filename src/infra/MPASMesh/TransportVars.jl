@@ -54,19 +54,24 @@ function Adapt.adapt_structure(to, x::TransportVars)
 end
 
 # --- Omega HorzUtil.h -------------------------------------------------------
+# The stencil geometry uses the C library trig functions (libm_*), as Omega's
+# Kokkos::cos/sin/acos/asin and std::atan2 do in its CPU build: Base.sin differs
+# from glibc sin in the last bit for some stencil angles (801 of 14,400 on the
+# overflow mesh), which changed the order-3/4 advection coefficients by 1 ulp.
+# (Omega's GPU build evaluates this on the device with the CUDA math library.)
 
 function _sphere_angle(ax, ay, az, bx, by, bz, cx, cy, cz)
-    a = acos(max(min(bx * cx + by * cy + bz * cz, 1.0), -1.0))
-    b = acos(max(min(ax * cx + ay * cy + az * cz, 1.0), -1.0))
-    c = acos(max(min(ax * bx + ay * by + az * bz, 1.0), -1.0))
+    a = libm_acos(max(min(bx * cx + by * cy + bz * cz, 1.0), -1.0))
+    b = libm_acos(max(min(ax * cx + ay * cy + az * cz, 1.0), -1.0))
+    c = libm_acos(max(min(ax * bx + ay * by + az * bz, 1.0), -1.0))
     ABx, ABy, ABz = bx - ax, by - ay, bz - az
     ACx, ACy, ACz = cx - ax, cy - ay, cz - az
     Dx = (ABy * ACz) - (ABz * ACy)
     Dy = -((ABx * ACz) - (ABz * ACx))
     Dz = (ABx * ACy) - (ABy * ACx)
     s = 0.5 * (a + b + c)
-    sin_angle = sqrt(min(1.0, max(0.0, (sin(s - b) * sin(s - c)) / (sin(b) * sin(c)))))
-    sa = 2.0 * asin(max(min(sin_angle, 1.0), -1.0))
+    sin_angle = sqrt(min(1.0, max(0.0, (libm_sin(s - b) * libm_sin(s - c)) / (libm_sin(b) * libm_sin(c)))))
+    sa = 2.0 * libm_asin(max(min(sin_angle, 1.0), -1.0))
     (Dx * ax + Dy * ay + Dz * az) < 0.0 && (sa = -sa)
     return sa
 end
@@ -75,7 +80,7 @@ function _arc_length(ax, ay, az, bx, by, bz)
     cx, cy, cz = bx - ax, by - ay, bz - az
     r = sqrt(ax * ax + ay * ay + az * az)
     c = sqrt(cx * cx + cy * cy + cz * cz)
-    return r * 2.0 * asin(c / (2.0 * r))
+    return r * 2.0 * libm_asin(c / (2.0 * r))
 end
 
 function _arc_bisect(ax, ay, az, bx, by, bz)
@@ -183,7 +188,7 @@ function second_derivative_on_cell(hm; on_sphere::Bool)
             thetaAbs = if ZC[1] == 1.0
                 π / 2
             elseif 1 - ZC[1] < 1.0e-6
-                π / 2 - (1 - ZC[1]) * atan(YC[1], XC[1])
+                π / 2 - (1 - ZC[1]) * libm_atan2(YC[1], XC[1])
             else
                 π / 2 - _sphere_angle(XC[1], YC[1], ZC[1], XC[2], YC[2], ZC[2], 0.0, 0.0, 1.0)
             end
@@ -196,8 +201,8 @@ function second_derivative_on_cell(hm; on_sphere::Bool)
                 dl = R * _arc_length(XC[1], YC[1], ZC[1], XC[ip1+1], YC[ip1+1], ZC[ip1+1])
                 thetat = i > 0 ? thetat_prev + thetav_prev : thetaAbs
                 thetat_prev = thetat; thetav_prev = thetav
-                xp[i+1] = cos(thetat) * dl
-                yp[i+1] = sin(thetat) * dl
+                xp[i+1] = libm_cos(thetat) * dl
+                yp[i+1] = libm_sin(thetat) * dl
                 e = edgesOnCell[i+1, c]
                 v1, v2 = verticesOnEdge[1, e], verticesOnEdge[2, e]
                 ec = _arc_bisect(xV[v1] / R, yV[v1] / R, zV[v1] / R,
@@ -212,8 +217,8 @@ function second_derivative_on_cell(hm; on_sphere::Bool)
                 a = angleEdge[e]
                 c != cellsOnEdge[1, e] && (a -= π)
                 angle2D[i] = a
-                xp[i] = dcEdge[e] * cos(a)
-                yp[i] = dcEdge[e] * sin(a)
+                xp[i] = dcEdge[e] * libm_cos(a)
+                yp[i] = dcEdge[e] * libm_sin(a)
             end
         end
         P = zeros(n + 1, 6)
@@ -225,7 +230,7 @@ function second_derivative_on_cell(hm; on_sphere::Bool)
         for i in 1:n
             e = edgesOnCell[i, c]
             ind = c == cellsOnEdge[1, e] ? 1 : 2
-            x = cos(angle2D[i]); y = sin(angle2D[i])
+            x = libm_cos(angle2D[i]); y = libm_sin(angle2D[i])
             for j in 1:n+1
                 derivTwo[j, ind, e] = 2 * x * x * B[4, j] + 2 * x * y * B[5, j] +
                                       2 * y * y * B[6, j]

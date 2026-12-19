@@ -309,9 +309,12 @@ end
     layered_horz_aux!(L, h, u, Mesh)
 
 The horizontal parts of AuxiliaryState::computeMomAux: vorticity on vertices
-and edges (VorticityAuxVars), the velocity divergence (KineticAuxVars), and,
-with del4 on, the vector Laplacian with its divergence and curl
+and edges (VorticityAuxVars), the velocity divergence (KineticAuxVars), and
+the vector Laplacian with its divergence and curl
 (VelocityDel2AuxVars). Uses `L.a.fluxHEdge`-independent inputs only.
+Everything is computed whatever the PV/KE/del2/del4 switches, as Omega's
+computeMomAux does (the History fields NormPlanetVort*, VelocityDivCell and
+VelDel2* then match Omega with the terms off).
 """
 function layered_horz_aux!(L, h, u, Mesh; nthreads=DEFAULT_NTHREADS)
     o = layered_options(L); a = L.a; H = a.horz
@@ -319,37 +322,27 @@ function layered_horz_aux!(L, h, u, Mesh; nthreads=DEFAULT_NTHREADS)
     HM = Mesh.HorzMesh; C = HM.PrimaryCells; E = HM.Edges; D = HM.DualCells
     VVD = Val(D.vertexDegree)
     backend = KA.get_backend(u)
-    if o.pv || o.del2 || o.del4
-        olh_vort_vertex!(backend, nthreads)(H.relVortV, H.normRelVortV, H.normPlanetVortV, h, u,
-                                            D.cellsOnVertex, D.edgesOnVertex, D.edgeSignOnVertex,
-                                            D.kiteAreasOnVertex, D.areaTriangle, E.dcEdge, D.fᵛ,
-                                            a.minLC, a.maxLC, a.minLET, a.maxLEB, H.minLVT,
-                                            H.maxLVB, VN, VVD, ndrange=D.nVertices)
-    end
-    if o.del2 || o.del4
-        olh_vel_div_cell!(backend, nthreads)(H.velDivCell, u, C.nEdgesOnCell, C.edgesOnCell,
-                                             C.edgeSignOnCell, E.dvEdge, C.areaCell, a.minLC,
-                                             a.maxLC, VN, VME, ndrange=C.nCells)
-    end
-    if o.del4
-        olh_del2_edge!(backend, nthreads)(H.del2Edge, H.velDivCell, H.relVortV, E.cellsOnEdge,
-                                          E.verticesOnEdge, E.dcEdge, E.dvEdge, a.minLEB, a.maxLET,
-                                          VN, ndrange=E.nEdges)
-    end
-    if o.pv
-        olh_vort_edge!(backend, nthreads)(H.normRelVortE, H.normPlanetVortE, H.normRelVortV,
-                                          H.normPlanetVortV, E.verticesOnEdge, a.minLET, a.maxLEB,
-                                          VN, ndrange=E.nEdges)
-    end
-    if o.del4
-        olh_del2_vertex!(backend, nthreads)(H.del2RelVortV, H.del2Edge, D.edgesOnVertex,
-                                            D.edgeSignOnVertex, D.areaTriangle, E.dcEdge, a.minLET,
-                                            a.maxLEB, H.minLVT, H.maxLVB, VN, VVD,
-                                            ndrange=D.nVertices)
-        olh_del2_cell!(backend, nthreads)(H.del2DivCell, H.del2Edge, C.nEdgesOnCell, C.edgesOnCell,
-                                          C.edgeSignOnCell, E.dvEdge, C.areaCell, a.minLEB,
-                                          a.maxLET, a.minLC, a.maxLC, VN, VME, ndrange=C.nCells)
-    end
+    olh_vort_vertex!(backend, nthreads)(H.relVortV, H.normRelVortV, H.normPlanetVortV, h, u,
+                                        D.cellsOnVertex, D.edgesOnVertex, D.edgeSignOnVertex,
+                                        D.kiteAreasOnVertex, D.areaTriangle, E.dcEdge, D.fᵛ,
+                                        a.minLC, a.maxLC, a.minLET, a.maxLEB, H.minLVT,
+                                        H.maxLVB, VN, VVD, ndrange=D.nVertices)
+    olh_vel_div_cell!(backend, nthreads)(H.velDivCell, u, C.nEdgesOnCell, C.edgesOnCell,
+                                         C.edgeSignOnCell, E.dvEdge, C.areaCell, a.minLC,
+                                         a.maxLC, VN, VME, ndrange=C.nCells)
+    olh_del2_edge!(backend, nthreads)(H.del2Edge, H.velDivCell, H.relVortV, E.cellsOnEdge,
+                                      E.verticesOnEdge, E.dcEdge, E.dvEdge, a.minLEB, a.maxLET,
+                                      VN, ndrange=E.nEdges)
+    olh_vort_edge!(backend, nthreads)(H.normRelVortE, H.normPlanetVortE, H.normRelVortV,
+                                      H.normPlanetVortV, E.verticesOnEdge, a.minLET, a.maxLEB,
+                                      VN, ndrange=E.nEdges)
+    olh_del2_vertex!(backend, nthreads)(H.del2RelVortV, H.del2Edge, D.edgesOnVertex,
+                                        D.edgeSignOnVertex, D.areaTriangle, E.dcEdge, a.minLET,
+                                        a.maxLEB, H.minLVT, H.maxLVB, VN, VVD,
+                                        ndrange=D.nVertices)
+    olh_del2_cell!(backend, nthreads)(H.del2DivCell, H.del2Edge, C.nEdgesOnCell, C.edgesOnCell,
+                                      C.edgeSignOnCell, E.dvEdge, C.areaCell, a.minLEB,
+                                      a.maxLET, a.minLC, a.maxLC, VN, VME, ndrange=C.nCells)
     return nothing
 end
 

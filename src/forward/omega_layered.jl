@@ -42,7 +42,7 @@
 using KernelAbstractions
 using .OmegaConstants: Gravity, RhoSw
 const OL_RHOG = RhoSw * Gravity          # Omega `constexpr Real RhoGravity = RhoSw * Gravity`
-const OL_FILL = 9.969209968386869e36     # Omega FillValueReal (NC_FILL_DOUBLE)
+const OL_FILL = OmegaConstants.FillValueReal   # Omega FillValueReal (NC_FILL_DOUBLE)
 
 """
     OmegaLayered{O}
@@ -89,16 +89,30 @@ end
     omega_layered_config(Config, nVertLevels) -> Bool
 
 Whether an Omega configuration runs the multilayer dynamics of
-[`OmegaLayered`](@ref): an Omega yaml with more than one layer and the
-`SplitExplicitRK2` stepper. (A single layer with `SplitExplicitRK2` keeps the
-shallow-water split-explicit stepper of Milestone 1.)
+[`OmegaLayered`](@ref): an Omega yaml with the `SplitExplicitRK2` stepper (any
+number of layers), or with more than one layer and another stepper that uses
+vertical physics (below).
+
+A single layer with `SplitExplicitRK2` (barotropic_gyre) also runs here, as Omega
+does: the barotropic subcycle in pressure units (`BtrPressAnomaly`, `BtrFlux /
+RhoGravity`, `DepthMeanSpecVol`), the full pressure gradient plus the barotropic
+anomaly gradient in the baroclinic tendency, and `EdgeMask / MeanPseudoThickEdge`
+surface stress. The shallow-water split-explicit stepper of Milestone 1
+(`ocn_timestep(..., ::Type{SplitExplicitRK2})` without `layered`) evaluates the
+same scheme in SSH units with those two pressure terms cancelled analytically,
+which differs from Omega by round-off amplified by `SshCell = Σh - H` (8e-10 in
+the velocity after one gyre step). It is kept for MPAS-style configs, the
+programmatic API, and Omega yamls that set the Julia-only key
+`TimeIntegration: ShallowWaterSplitExplicit: true` (one layer only; Omega ignores
+the key), e.g. the shallow-water adjoint tests.
 """
 function omega_layered_config(Config, nVertLevels::Integer)
     config_has(Config.namelist, "omega") || return false
-    nVertLevels > 1 || return false
     O = Config.namelist.dict["omega"]
     stepper = _layered_stepper_name(O)
-    stepper == "splitexplicitrk2" && return true
+    stepper == "splitexplicitrk2" &&
+        return nVertLevels > 1 || (nVertLevels == 1 && !_sw_split_explicit(O))
+    nVertLevels > 1 || return false
     # other steppers (Milestone 4: RungeKutta4, ForwardBackward; the rest raise
     # an error in ocn_physics_layered): multilayer runs that use any vertical
     # physics; the others (e.g. merry_go_round: tracer transport only) keep the
@@ -109,6 +123,11 @@ function omega_layered_config(Config, nVertLevels::Integer)
                 "TracerVertMixTendencyEnable", "ThicknessVertAdvTendencyEnable",
                 "VelocityVertAdvTendencyEnable"))
 end
+
+# Julia-only opt-out: keep a single-layer SplitExplicitRK2 config on the
+# shallow-water split-explicit stepper (see omega_layered_config)
+_sw_split_explicit(O) =
+    Bool(get(get(O, "TimeIntegration", Dict()), "ShallowWaterSplitExplicit", false))
 
 # the time step [s] of an Omega configuration
 function _layered_dt(Config)
@@ -200,7 +219,10 @@ function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
     opts.eos === :constant && fill!(bvf, OL_FILL)
     a = (
         # vertical coordinate
-        pInt=z(N + 1, nC), pMid=z(N, nC), sfcP=dev(sfcP), zInt=z(N + 1, nC), zMid=z(N, nC),
+        pInt=z(N + 1, nC), pMid=z(N, nC), sfcP=dev(sfcP),
+        # GeomZ*: Omega's attach-time fill value outside the active layers (see
+        # OmegaVertCoord.compute_geom_z!, which keeps it there)
+        zInt=fill!(z(N + 1, nC), OL_FILL), zMid=fill!(z(N, nC), OL_FILL),
         sshCell=z(nC), botDepth=dev(bot), totH=z(nC), target=z(N, nC), wts=dev(w),
         minLC=dev(Int32.(Array(VM.minLevelCell))), maxLC=dev(Int32.(Array(VM.maxLevelCell))),
         minLET=dev(minTop), minLEB=dev(minBot), maxLET=dev(maxTop), maxLEB=dev(maxBot),
@@ -862,7 +884,9 @@ function layered_mom_vert_aux!(L::OmegaLayered, h, tracers, Mesh; nthreads=DEFAU
     o = layered_options(L); a = L.a
     OmegaVertCoord.compute_pressure!(a.pInt, a.pMid, h, a.sfcP, a.minLC, a.maxLC; nthreads)
     Ct = _tracer_view(tracers, o.iTemp); Sa = _tracer_view(tracers, o.iSalt)
-    if o.pgrad === :fv
+    # Omega computes the derivatives whenever PressureGradType is FiniteVolume,
+    # also with PressureGradTendencyEnable = false (History SpecVolDCt/DSa/DP)
+    if o.pgrad === :fv || get(o, :svDerivs, false)
         OmegaEos.compute_specvol_and_derivs!(a.sv, a.svDCt, a.svDSa, a.svDP, L.eos, Ct, Sa,
                                              a.pMid, a.minLC, a.maxLC; nthreads)
     else
@@ -1413,7 +1437,10 @@ function ocn_physics_layered(Config, Mesh)
     check(iTemp === nothing || iSalt === nothing,
           "multilayer runs need the Temperature and Salinity tracers (Eos)")
     hadvOn = nT > 0 && on("TracerHorzAdvTendencyEnable"; default=true)
-    vadvOn = nT > 0 && on("TracerVertAdvTendencyEnable"; default=true)
+    # one layer (barotropic_gyre): no interior interface, the vertical flux is
+    # identically zero (and tracers_required builds no Transport for it)
+    vadvOn = nT > 0 && Mesh.VertMesh.nVertLevels > 1 &&
+             on("TracerVertAdvTendencyEnable"; default=true)
     horder = Int(get(A, "HorzTracerFluxOrder", 3))
     hfct = on("HorzTracerFluxLimiterEnable", A; default=true)
     check(hadvOn && !(horder in (2, 3, 4)), "HorzTracerFluxOrder = $horder")
@@ -1464,7 +1491,7 @@ function ocn_physics_layered(Config, Mesh)
             velVAdv=on("VelocityVertAdvTendencyEnable"; default=true),
             trHAdv=hadvOn ? (hfct ? :fct : :std) : :none,
             trVAdv=vadvOn, trVAdvOrder=vorder, trVAdvFCT=vfct,
-            pgrad=pgrad, quadPoints=quad, eos=eos,
+            pgrad=pgrad, quadPoints=quad, eos=eos, svDerivs=pgType == "finitevolume",
             sfcStress=on("SfcStressForcingTendencyEnable"),
             restore=restore && !isempty(restoreIdx), restoreIdx=Tuple(restoreIdx),
             velVMix=velVMix, trVMix=trVMix, shear=shear, conv=conv, riSmoothLoops=riLoops,

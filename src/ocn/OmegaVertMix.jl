@@ -52,6 +52,8 @@ using KernelAbstractions
 const KA = KernelAbstractions
 using ..OmegaConstants
 using ..TriDiagSolvers: thomas_diffusion_column!
+# Kokkos::pow is the C library pow in Omega's CPU build (CUDA's on GPUs)
+using ..CLibm: libm_pow
 
 export default_vmix_params, VertMixWorkspace, compute_tangential_velocity!,
        compute_grad_richardson!, smooth_121!, compute_vert_mix!,
@@ -243,7 +245,7 @@ end
         return base
     elseif ri < ricrit
         r = ri / ricrit
-        return (1.0 - r * r)^ex * base
+        return libm_pow(1.0 - r * r, ex) * base
     else
         return zero(ri)
     end
