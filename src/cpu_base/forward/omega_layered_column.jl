@@ -261,8 +261,8 @@ function layered_kpp_update!(L::OmegaLayered, Prog, Mesh; nthreads=DEFAULT_NTHRE
     OmegaKPP.kpp_update!(K, L.eos, _tracer_view(tr, o.iTemp), _tracer_view(tr, o.iSalt), u, K.vt,
                          a.sflux, K.stressZ, K.stressM, a.pMid, a.sfcP, a.sv, a.bvf, a.zInt,
                          a.zMid, a.sshCell,
-                         (C.nEdgesOnCell, C.edgesOnCell, C.cellsOnCell, C.areaCell, E.dcEdge,
-                          E.dvEdge),
+                         MeshArrays((C.nEdgesOnCell, C.edgesOnCell, C.cellsOnCell, C.areaCell, E.dcEdge,
+                          E.dvEdge)),
                          a.minLC, a.maxLC, a.minLEB, a.maxLET, K.P, K.intDiff, K.intVisc;
                          use_tracer_forcing=o.kppTracerForcing, langmuir=o.kppLangmuir,
                          smoothing=o.kppSmooth, enhanced=o.kppEnhanced, match_both=o.kppMatch,
@@ -276,7 +276,7 @@ end
 function layered_vert_mix_coeffs!(L::OmegaLayered, u, Mesh; nthreads=DEFAULT_NTHREADS)
     o = layered_options(L); a = L.a
     C = Mesh.HorzMesh.PrimaryCells; E = Mesh.HorzMesh.Edges
-    mesh = (C.nEdgesOnCell, C.edgesOnCell, C.cellsOnCell, E.dcEdge, E.dvEdge)
+    mesh = MeshArrays((C.nEdgesOnCell, C.edgesOnCell, C.cellsOnCell, E.dcEdge, E.dvEdge))
     if get(o, :kpp, false)
         K = a.kpp
         OmegaKPP.compute_vert_mix_kpp!(a.vertDiff, a.vertVisc, a.ri, a.riSm, a.vmWork, u, a.vt,

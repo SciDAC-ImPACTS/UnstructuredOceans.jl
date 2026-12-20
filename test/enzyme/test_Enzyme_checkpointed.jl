@@ -17,6 +17,9 @@
 #    state, carry-over state, viscosity viscDel2, parameters): Taylor tests
 #    (second-order remainder, ADCheck.taylor_test), and forward/reverse dot tests
 #    (ocn_run_loop_fwd! tangent vs the reverse gradient of a WeightedSum loss).
+# 4. Reverse runs with 1e12-weighted losses and a zero-seed forward run leave every
+#    float array the model shares with its shadow (the mesh) bitwise unchanged,
+#    and the zero seed gives a zero tangent.
 #
 #   julia --project=<testenv> test/enzyme/test_Enzyme_checkpointed.jl
 using Test
@@ -414,5 +417,62 @@ const LOSS_OK = Dict{String, Vector{Bool}}()
     end
     for (lname, oks) in LOSS_OK
         @test any(oks)
+    end
+end
+
+# ---------------------------------------------------------------------------
+# 4. The derivative passes leave the shared arrays unchanged
+# ---------------------------------------------------------------------------
+# ocn_init_shadows aliases the mesh (and other inactive data) between the model and
+# its shadow. A kernel that lets a derivative reach one of these arrays writes it
+# INTO the primal: the reverse pass adds the adjoint to the geometry (found for the
+# 0.25 dcEdge dvEdge weights of VertMix and KPP, which received the mesh arrays in a
+# plain tuple, now in the inactive MeshArrays; with 1e12-weighted losses the edge
+# lengths moved by up to 2e-2 m), the forward pass gives a nonzero tangent for a
+# zero seed.
+# Every float array the model shares with its shadow must be bitwise unchanged.
+function shared_float_arrays(m, dm)
+    seen = IdDict{Any, Bool}()
+    function walk!(out, x)
+        if x isa AbstractArray{<:AbstractFloat}
+            haskey(seen, x) || (seen[x] = true; push!(out, x))
+        elseif x isa Tuple || x isa NamedTuple
+            foreach(k -> walk!(out, x[k]), keys(x))
+        elseif x === nothing || x isa Number || x isa Symbol || x isa Function ||
+               x isa Type || x isa AbstractString || x isa AbstractArray
+        elseif isstructtype(typeof(x)) && !haskey(seen, x)
+            seen[x] = true
+            foreach(f -> isdefined(x, f) && walk!(out, getfield(x, f)), fieldnames(typeof(x)))
+        end
+        return out
+    end
+    am = walk!(Any[], m); empty!(seen)
+    ad = IdDict{Any, Bool}(x => true for x in walk!(Any[], dm))
+    return [x for x in am if haskey(ad, x)]
+end
+
+@testset "derivative passes leave the shared (mesh) arrays unchanged" begin
+    nsteps = 4
+    for lbl in ("kpp_combined realistic SE", "kpp_combined realistic RK4",
+                "kpp_combined realistic FB", "barotropic_channel SE")
+        m0 = MODELS[lbl]
+        for f in (:tracers, :normalVelocity)
+            m = deepcopy(m0); dm = ocn_init_shadows(m)
+            sh = shared_float_arrays(m, dm); before = deepcopy(sh)
+            w = fill(1e12, size(getfield(m0.Prog, f)[end]))
+            ocn_run_loop_checkpointed!(m, dm, nsteps; loss=WeightedSum(f, w), nsnaps=2)
+            nbad = count(i -> !isequal(before[i], sh[i]), eachindex(sh))
+            @info "shared arrays changed by the adjoint: $lbl, WeightedSum($f, 1e12)" nbad nshared = length(sh)
+            @test !isempty(sh)
+            @test nbad == 0
+        end
+        m = deepcopy(m0); dm = ocn_init_shadows(m)
+        sh = shared_float_arrays(m, dm); before = deepcopy(sh)
+        ocn_run_loop_fwd!(m, dm, nsteps)
+        nbad = count(i -> !isequal(before[i], sh[i]), eachindex(sh))
+        @info "forward mode, zero seed: $lbl" nbad
+        @test nbad == 0
+        @test all(iszero, dm.Prog.tracers[end]) && all(iszero, dm.Prog.normalVelocity[end]) &&
+              all(iszero, dm.Prog.layerThickness[end])
     end
 end
