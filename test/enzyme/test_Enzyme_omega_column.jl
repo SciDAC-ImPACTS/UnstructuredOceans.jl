@@ -460,7 +460,7 @@ end
                 gfd = NaN; best = Inf
                 for ε in (1e-2, 1e-3, 1e-4, 1e-5)
                     f1 = cdiff(ε); f2 = cdiff(ε / 2)
-                    for f in (f1, f2, (4f2 - f1) / 3)
+                    for f in (f1, f2, (4 * f2 - f1) / 3)
                         r = abs(gad - f) / max(abs(f), 1e-300)
                         r < best && (best = r; gfd = f)
                     end

@@ -123,11 +123,19 @@ one_entry(x0, i) = (d = zero(x0); d[i] = x0[i]; d)
                 # central differences at several relative steps (with Richardson
                 # extrapolation of each pair), keeping the one closest to AD: KPP
                 # wants small steps (piecewise), the weak, nearly linear mesh
-                # scaling of the viscosity large ones
+                # scaling of the viscosity large ones. The mesh scaling moves the
+                # loss by only ~3e-9 per unit relative step (SE del2), against a
+                # round-off noise of the loss of ~1e-13..5e-13 (a sum of ~1.8e4 in
+                # magnitude), so its central differences at steps <= 0.1 scatter by
+                # 1e-3 (release/fix REPORT, P3); it also gets relative steps 1 and
+                # 0.5 (x0 -> 0 .. 2 x0: no viscosity .. twice the viscosity; the
+                # loss is linear in the scaling to ~2e-5 over that range).
                 gfd = NaN; best = Inf
-                for ε in (1e-1, 1e-2, 1e-3, 1e-4, 1e-5)
+                steps = path[1] === :meshScaling ? (1.0, 0.5, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5) :
+                                                   (1e-1, 1e-2, 1e-3, 1e-4, 1e-5)
+                for ε in steps
                     f1 = cdiff(ε); f2 = cdiff(ε / 2)
-                    for f in (f1, f2, (4f2 - f1) / 3)
+                    for f in (f1, f2, (4 * f2 - f1) / 3)
                         r = abs(gad - f) / max(abs(f), 1e-300)
                         r < best && (best = r; gfd = f)
                     end
