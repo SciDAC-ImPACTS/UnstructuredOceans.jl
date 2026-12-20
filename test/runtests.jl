@@ -78,6 +78,8 @@ end
             include("enzyme/test_Enzyme_viscosity.jl")
             include_isolated("enzyme/test_Enzyme_omega_terms.jl")
             include_isolated("enzyme/test_Enzyme_split_explicit.jl")
+            # forward mode on CUDA through views/reshapes of device arrays (RK4 coefficients)
+            include_isolated("enzyme/test_Enzyme_gpu_forward.jl")
             include_isolated("enzyme/test_Enzyme_tracers.jl")
             include_isolated("enzyme/test_Enzyme_omega_layered.jl")
             include_isolated("enzyme/test_Enzyme_omega_planar.jl")

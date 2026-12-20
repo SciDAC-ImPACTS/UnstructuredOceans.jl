@@ -26,6 +26,9 @@ module UnstructuredOceansCUDAEnzymeExt
 #
 # `ka_rules_fast!(false)` switches back to KA's rules (plus the tape free of 3), for
 # comparisons; the default is on.
+#
+# At the end: a corrected Enzyme *forward*-mode rule for derived CuArrays (contiguous views,
+# reshapes), whose shadow CUDA.jl builds on the primal memory.
 
 using CUDA
 using CUDA: CUDABackend
@@ -131,6 +134,40 @@ function reverse(config::RevConfig, func::EnzymeCore.Const{<:KA.Kernel{<:CUDABac
     rev_kernel(f, Mode, subtape, Val(TapeType), args...; ndrange, workgroupsize)
     subtape isa CuArray && CUDA.unsafe_free!(subtape)   # stream-ordered: after the reverse kernel
     return ntuple(_ -> nothing, Val(N))
+end
+
+# ---------------------------------------------------------------------------
+# Forward mode: shadow of a derived CuArray
+# ---------------------------------------------------------------------------
+# A contiguous `view` or a `reshape` of a CuArray is a new CuArray on the same memory
+# (GPUArrays.derive -> `CuArray{T,N}(copy(a.data), dims; maxsize, offset)`). CUDA.jl's
+# Enzyme forward rule for that constructor (CUDACore 6.4.2, ext/EnzymeCoreExt.jl,
+# `forward(config, ::Const{Type{<:CuArray}}, RT, uval::Annotation{<:DataRef}, ...)`)
+# builds the shadow on the primal's DataRef (`uval.val`), so the shadow of the derived
+# array *is* the primal memory: the tangent of anything computed from it picks up the
+# primal values (`y = x + view(K, 1:1)[1] t` with all shadows zero gives dy = K[1] t).
+# Its reverse-mode rule (augmented_primal) uses `uval.dval` and is correct. The RK4
+# stepper reads its coefficients through `view(P.coef, j:j)`, so GPU forward-mode
+# tangents of RungeKutta4 runs were wrong (release/fix REPORT, P1; MWE
+# release/fix/scripts/mwe_view2.jl). This more specific method (a `Duplicated` DataRef,
+# width 1) builds the shadow on the shadow's DataRef, as the reverse rule does. It can
+# be removed once CUDA.jl's forward rule uses `uval.dval`.
+const _DataRef = CUDA.CUDACore.DataRef
+
+function EnzymeCore.EnzymeRules.forward(config::EnzymeCore.EnzymeRules.FwdConfigWidth{1},
+                                        ofn::EnzymeCore.Const{Type{CT}}, ::Type{RT},
+                                        uval::EnzymeCore.Duplicated{DR}, args...;
+                                        kwargs...) where {CT <: CuArray, DR <: _DataRef, RT}
+    primargs = map(a -> a.val, args)
+    if EnzymeCore.EnzymeRules.needs_primal(config) && EnzymeCore.EnzymeRules.needs_shadow(config)
+        return EnzymeCore.Duplicated(ofn.val(uval.val, primargs...; kwargs...),
+                                     ofn.val(uval.dval, primargs...; kwargs...))
+    elseif EnzymeCore.EnzymeRules.needs_shadow(config)
+        return ofn.val(uval.dval, primargs...; kwargs...)
+    elseif EnzymeCore.EnzymeRules.needs_primal(config)
+        return ofn.val(uval.val, primargs...; kwargs...)
+    end
+    return nothing
 end
 
 end # module UnstructuredOceansCUDAEnzymeExt
