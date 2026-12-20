@@ -108,7 +108,7 @@ end
             invNew = 1.0 / fma(dtv, w[k + 1, c] - w[k, c], hProv[k, c])
             maybe_static_foreach(olv_vert_fct_bounds_tracer!, Val(NT), unroll_on(tr), k, c,
                                  flxIn, flxOut, work, tr, hProv, flx, lo, dtv, invNew, kmin, kmax,
-                                 Val(FD))
+                                 Val(FD), unroll_on(tr))
         end
     end
 end
@@ -118,7 +118,8 @@ end
 # olv_vert_fct_tend!, see the comment block after TracerTendency.fct_factor), every value
 # is the stock expression (same fma form).
 @inline function olv_vert_fct_bounds_tracer!(l, k, c, flxIn, flxOut, work, tr, hProv, flx, lo,
-                                             dtv, invNew, kmin, kmax, ::Val{FD}) where {FD}
+                                             dtv, invNew, kmin, kmax, ::Val{FD},
+                                             ::Val{DEV}=Val(true)) where {FD, DEV}
     @inbounds begin
         t = tr[l, k, c]
         tmax = t
@@ -149,7 +150,8 @@ end
                    TracerTendency.fct_pos(flx[l, k, c], lo[l, k, c], Val(FD))
         end
         th = t * hProv[k, c]
-        tMinNew = fma(dtv, wt + fout, th) * invNew
+        XMin = fma(dtv, wt + fout, th)
+        tMinNew = XMin * invNew
         tUp = fma(dtv, wt, th) * invNew
         # tMaxNew - tUp as one fma, fma(XMax, invNew, -tUp) with XMax * invNew = tMaxNew: the
         # contraction ptxas applies here in the plain kernel (checked bitwise against host
@@ -165,8 +167,17 @@ end
             flxIn[l, k, c] = min(1.0, max(0.0, sIn))
             flxOut[l, k, c] = min(1.0, max(0.0, sOut))
         else
+            # Device arrays (DEV = unroll_on(tr), compile time): tUp - tMinNew as one fma,
+            # fma(-XMin, invNew, tUp) with XMin * invNew = tMinNew, the contraction ptxas applies
+            # here in the plain Band/Frozen kernel (the Stock kernel rounds both; checked bitwise
+            # against host emulations on overflow, release/fix REPORT, open item 1). Left
+            # implicit, the Enzyme reverse kernel's augmented primal rounded both, so its flxOut
+            # differed from the plain one by an ulp and GPU reverse-mode gradients followed
+            # another trajectory. Host arrays keep the stock rounding (the CPU does not
+            # contract), so on the CPU every Band/Frozen value stays bitwise the Stock one.
             nIn = tmax - tUp; dIn = dMax + TracerTendency.FCT_EPS
-            nOut = tUp - tmin; dOut = tUp - tMinNew + TracerTendency.FCT_EPS
+            nOut = tUp - tmin
+            dOut = (DEV ? fma(-XMin, invNew, tUp) : tUp - tMinNew) + TracerTendency.FCT_EPS
             sIn = nIn / dIn
             sOut = nOut / dOut
             sc = max(abs(tmax), abs(tmin))
