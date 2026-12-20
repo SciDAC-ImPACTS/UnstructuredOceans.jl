@@ -150,16 +150,22 @@ end
         end
         th = t * hProv[k, c]
         tMinNew = fma(dtv, wt + fout, th) * invNew
-        tMaxNew = fma(dtv, wt + fin, th) * invNew
         tUp = fma(dtv, wt, th) * invNew
+        # tMaxNew - tUp as one fma, fma(XMax, invNew, -tUp) with XMax * invNew = tMaxNew: the
+        # contraction ptxas applies here in the plain kernel (checked bitwise against host
+        # emulations on overflow, release/fix REPORT P2). Left implicit, the Enzyme
+        # forward-mode kernel is contracted differently (tMaxNew and tUp rounded, then
+        # subtracted), so its primal limiter factor flxIn differed from the plain one by an
+        # ulp, and GPU JVPs followed another FCT-tie trajectory. GPU only.
+        dMax = fma(fma(dtv, wt + fin, th), invNew, -tUp)
         if FD === nothing
-            sIn = (tmax - tUp) / (tMaxNew - tUp + TracerTendency.FCT_EPS)
+            sIn = (tmax - tUp) / (dMax + TracerTendency.FCT_EPS)
             sOut = (tUp - tmin) / (tUp - tMinNew + TracerTendency.FCT_EPS)
             work[l, k, c] = wt
             flxIn[l, k, c] = min(1.0, max(0.0, sIn))
             flxOut[l, k, c] = min(1.0, max(0.0, sOut))
         else
-            nIn = tmax - tUp; dIn = tMaxNew - tUp + TracerTendency.FCT_EPS
+            nIn = tmax - tUp; dIn = dMax + TracerTendency.FCT_EPS
             nOut = tUp - tmin; dOut = tUp - tMinNew + TracerTendency.FCT_EPS
             sIn = nIn / dIn
             sOut = nOut / dOut
