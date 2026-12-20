@@ -306,7 +306,7 @@ end
 @kernel function osbl_profile_kernel!(riBulk, riShear, vt2, bJump,
                                       rho, u, vt, uStar, b0,
                                       bvf, lfac, zInt, zMid, ssh, meshc, minLC, maxLC,
-                                      minLEB, maxLET, P,
+                                      minLEB, maxLET, P, es,
                                       ::Val{N}, ::Val{ME}, ::Val{U},
                                       ::Val{TopFix}=Val(0)) where {N, ME, U, TopFix}
     K, c = @index(Global, NTuple)
@@ -364,12 +364,18 @@ end
             bJump[KInt, c] = DeltaB
 
             # per-edge surface-layer velocity averages and the shear
-            DeltaVSq, EdgeWeightSum = maybe_static_reduce(osbl_edge_shear, (0.0, 0.0), Val(ME),
-                                                          Val(U), K, c, NEdges, InvAreaCell,
-                                                          SurfLayerDepth, edgesOnCell,
-                                                          cellsOnCell, dcEdge, dvEdge, minLEB,
-                                                          maxLET, zInt, ssh, u, vt, Val(N),
-                                                          Val(U))
+            if es === nothing
+                DeltaVSq, EdgeWeightSum = maybe_static_reduce(osbl_edge_shear, (0.0, 0.0), Val(ME),
+                                                              Val(U), K, c, NEdges, InvAreaCell,
+                                                              SurfLayerDepth, edgesOnCell,
+                                                              cellsOnCell, dcEdge, dvEdge, minLEB,
+                                                              maxLET, zInt, ssh, u, vt, Val(N),
+                                                              Val(U))
+            else
+                # the same sum over the precomputed per-edge terms (osbl_edge_term_kernel!)
+                DeltaVSq, EdgeWeightSum = maybe_static_reduce(osbl_edge_sum, (0.0, 0.0), Val(ME),
+                                                              Val(U), K, c, es)
+            end
             if EdgeWeightSum > 0.0
                 DeltaVSq /= EdgeWeightSum
             end
@@ -435,6 +441,22 @@ end
                                  cellsOnCell, dcEdge, dvEdge, minLEB, maxLET, zInt, ssh, u, vt,
                                  ::Val{N}, ::Val{U}) where {N, U}
     DeltaVSq, EdgeWeightSum = acc
+    EdgeShear, wt, ok = osbl_edge_term(J, K, c, NEdges, InvAreaCell, SurfLayerDepth, edgesOnCell,
+                                       cellsOnCell, dcEdge, dvEdge, minLEB, maxLET, zInt, ssh, u,
+                                       vt, Val(N), Val(U))
+    if ok
+        DeltaVSq += wt * EdgeShear
+        EdgeWeightSum += wt
+    end
+    return (DeltaVSq, EdgeWeightSum)
+end
+
+# the shear term of edge slot J of cell c for layer K and its weight; ok = false when
+# the slot has no edge or the edge has no layer
+@inline function osbl_edge_term(J, K, c, NEdges, InvAreaCell, SurfLayerDepth, edgesOnCell,
+                                cellsOnCell, dcEdge, dvEdge, minLEB, maxLET, zInt, ssh, u, vt,
+                                ::Val{N}, ::Val{U}) where {N, U}
+    EdgeShear = 0.0; wt = 0.0; ok = false
     @inbounds if J <= NEdges
         e = edgesOnCell[J, c]
         kemin = minLEB[e]; kemax = maxLET[e]
@@ -461,7 +483,61 @@ end
             DUn = u[KE, e] - UnAvg
             DVt = vt[KE, e] - VtAvg
             EdgeShear = DUn * DUn + DVt * DVt
-            DeltaVSq += wt * EdgeShear
+            ok = true
+        end
+    end
+    return (EdgeShear, wt, ok)
+end
+
+# Compile time (GPU adjoint): the edge terms of osbl_profile_kernel! unrolled over all edge
+# slots (ME) and, inside, over the levels (N) made it by far the largest kernel of the
+# KPP configurations (qu240: Enzyme's augmented forward alone compiled for ~1300 s). They are
+# computed here instead, one thread per (layer K, edge slot J, cell c), into
+# es[2J-1, K, c] (shear) and es[2J, K, c] (weight; -1 when the slot does not count), and
+# osbl_profile_kernel! sums them in the same order: same operations, same values.
+@kernel function osbl_edge_term_kernel!(es, u, vt, zInt, ssh, meshc, minLC, maxLC, minLEB,
+                                        maxLET, P, ::Val{N}, ::Val{ME},
+                                        ::Val{U}) where {N, ME, U}
+    K, jcell = @index(Global, NTuple)
+    J = (jcell - 1) % ME + 1
+    c = (jcell - 1) ÷ ME + 1
+    nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge = meshc
+    @inbounds begin
+        KMin = Int(minLC[c])
+        KMax = Int(maxLC[c])
+        Ssh = ssh[c]
+        KInt = K + 1
+        ZDepth = Ssh - zInt[min(KInt, N + 1), c]
+        EdgeShear = 0.0; wt = -1.0
+        if !(KMin < 1 || KMin > N || KMax < KMin) && K >= KMin && K <= KMax &&
+           !(ZDepth < NumericalTolerance)
+            SLE = P[2]
+            NEdges = nEdgesOnCell[c]
+            InvAreaCell = 1.0 / areaCell[c]
+            SurfLayerDepth = SLE * ZDepth
+            s, w, ok = osbl_edge_term(J, K, c, NEdges, InvAreaCell, SurfLayerDepth, edgesOnCell,
+                                      cellsOnCell, dcEdge, dvEdge, minLEB, maxLET, zInt, ssh, u,
+                                      vt, Val(N), Val(U))
+            if ok
+                EdgeShear = s; wt = w
+            end
+        end
+        es[2J-1, K, c] = EdgeShear
+        es[2J, K, c] = wt
+    end
+end
+
+# K.edgeTerms if K has it, else nothing (decided from the type: no run-time branch)
+@generated _edge_terms(K::NamedTuple{names}) where {names} =
+    (:edgeTerms in names) ? :(getfield(K, :edgeTerms)) : :(nothing)
+_edge_terms(K) = nothing
+
+@inline function osbl_edge_sum(J, acc, K, c, es)
+    DeltaVSq, EdgeWeightSum = acc
+    @inbounds begin
+        wt = es[2J, K, c]
+        if wt >= 0.0
+            DeltaVSq += wt * es[2J-1, K, c]
             EdgeWeightSum += wt
         end
     end
@@ -819,9 +895,16 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
                                         ndrange=nC)
     osbl_diag_init_kernel!(backend, column_wg(N + 1))(K.riBulk, K.riShear, K.vt2, K.bJump, minLC,
                                                       maxLC, VN, ndrange=(N + 1, nC))
+    # per-edge shear terms in their own kernel when K has the buffer (kpp_arrays on GPUs)
+    es = _edge_terms(K)
+    if es !== nothing
+        osbl_edge_term_kernel!(backend, column_wg(N))(es, u, vt, zInt, ssh, mesh, minLC, maxLC,
+                                                      minLEB, maxLET, P, VN, VME, VU,
+                                                      ndrange=(N, size(edgesOnCell, 1) * nC))
+    end
     osbl_profile_kernel!(backend, column_wg(N))(K.riBulk, K.riShear, K.vt2, K.bJump, K.rho, u, vt,
                                                 K.uStar, K.b0, bvf, K.lfac, zInt, zMid, ssh, mesh,
-                                                minLC, maxLC, minLEB, maxLET, P, VN, VME, VU,
+                                                minLC, maxLC, minLEB, maxLET, P, es, VN, VME, VU,
                                                 Val(top_fix), ndrange=(N, nC))
     osbl_search_kernel!(backend, nthreads)(K.osbl, K.osblIdx, K.riBulk, K.riShear, K.vt2, K.bJump,
                                            K.iceFrac, zInt, zMid, ssh, minLC, maxLC, P, VN,
