@@ -34,7 +34,7 @@ using CUDA
 using CUDA: CUDABackend
 using Enzyme
 import Enzyme: EnzymeCore
-import Enzyme.EnzymeRules: augmented_primal, reverse, RevConfig, overwritten, AugmentedReturn
+import Enzyme.EnzymeRules: augmented_primal, reverse, RevConfig, overwritten, AugmentedReturn, FwdConfig
 import KernelAbstractions as KA
 import UnstructuredOceans
 
@@ -167,6 +167,71 @@ function EnzymeCore.EnzymeRules.forward(config::EnzymeCore.EnzymeRules.FwdConfig
     elseif EnzymeCore.EnzymeRules.needs_primal(config)
         return ofn.val(uval.val, primargs...; kwargs...)
     end
+    return nothing
+end
+
+# ---------------------------------------------------------------------------------------------
+# ka_launch! (src/base/cpu_twin.jl): the launches of the GPU code. Enzyme compiles each
+# differentiated call into a host thunk: one per dynamically dispatched launch (most launch
+# sites: workgroup sizes and Val sizes are run-time values), and the step's thunk for the
+# static ones. Inference and code generation of a call include the callee's primal body even
+# when a rule replaces it, so a plain `kernel(args...)` launch costs every thunk KA's and CUDA's
+# launch code for that kernel (~9 s per launch site on the overflow adjoint, ~0.1 s with the
+# method below; `release/compile` REPORT). Under Enzyme (`within_autodiff()`, a constant true
+# in Enzyme's interpreter and false otherwise) the primal hides the launch behind an inference
+# barrier, and the rules call the kernel rules above through barriers: the launch code is
+# compiled once per kernel signature by Julia's JIT. Outside Enzyme the launch is
+# the direct call. Kernels, arguments, tapes and launch order are those of the rules above.
+@inline function UnstructuredOceans.ka_launch!(kernel::KA.Kernel{<:CUDABackend}, args::Vararg{Any, N};
+                                               ndrange = nothing, workgroupsize = nothing) where {N}
+    if Enzyme.within_autodiff()
+        Base.inferencebarrier(_launch_dyn)(kernel, ndrange, workgroupsize, args...)
+    else
+        kernel(args...; ndrange, workgroupsize)
+    end
+    return nothing
+end
+_launch_dyn(kernel, ndrange, workgroupsize, args...) = (kernel(args...; ndrange, workgroupsize); nothing)
+
+# The rules of a ka_launch! call are those of the kernel call above (`augmented_primal` /
+# `reverse` for `Const{<:KA.Kernel{<:CUDABackend}}`), called through an inference barrier with
+# the kernel call's config: overwritten(config) of ka_launch!(kernel, args...) is
+# (ka_launch!, kernel, args...), of kernel(args...) it is (kernel, args...).
+_kernel_config(::RevConfig{NP, NS, W, OW, RA, SZ}) where {NP, NS, W, OW, RA, SZ} =
+    RevConfig{NP, NS, W, Base.tail(OW), RA, SZ}()
+# (positional, arguments as one tuple: the barrier's dynamic dispatch stays a plain
+# 5-argument call, no keyword call or splat at run time)
+_kl_aug(config, kernel, ndrange, workgroupsize, args) =
+    augmented_primal(config, kernel, EnzymeCore.Const{Nothing}, args...; ndrange, workgroupsize).tape
+_kl_rev(config, kernel, tape, ndrange, workgroupsize, args) =
+    (reverse(config, kernel, EnzymeCore.Const{Nothing}, tape, args...; ndrange, workgroupsize); nothing)
+
+function augmented_primal(config::RevConfig, ::EnzymeCore.Const{typeof(UnstructuredOceans.ka_launch!)},
+                          ::Type{EnzymeCore.Const{Nothing}},
+                          kernel::EnzymeCore.Const{<:KA.Kernel{<:CUDABackend}}, args::Vararg{Any, N};
+                          ndrange = nothing, workgroupsize = nothing) where {N}
+    tape = Base.inferencebarrier(_kl_aug)(_kernel_config(config), kernel, ndrange, workgroupsize, args)
+    return AugmentedReturn{Nothing, Nothing, Any}(nothing, nothing, tape)
+end
+
+function reverse(config::RevConfig, ::EnzymeCore.Const{typeof(UnstructuredOceans.ka_launch!)},
+                 ::Type{<:EnzymeCore.Annotation}, tape,
+                 kernel::EnzymeCore.Const{<:KA.Kernel{<:CUDABackend}}, args::Vararg{Any, N};
+                 ndrange = nothing, workgroupsize = nothing) where {N}
+    Base.inferencebarrier(_kl_rev)(_kernel_config(config), kernel, tape, ndrange, workgroupsize, args)
+    return ntuple(_ -> nothing, Val(N + 1))
+end
+
+
+# Forward mode: KernelAbstractions' forward rule of the kernel call, through a barrier.
+_kl_fwd(config, kernel, ndrange, workgroupsize, args) =
+    (Enzyme.EnzymeRules.forward(config, kernel, EnzymeCore.Const{Nothing}, args...; ndrange, workgroupsize); nothing)
+
+function Enzyme.EnzymeRules.forward(config::FwdConfig, ::EnzymeCore.Const{typeof(UnstructuredOceans.ka_launch!)},
+                                    ::Type{EnzymeCore.Const{Nothing}},
+                                    kernel::EnzymeCore.Const{<:KA.Kernel{<:CUDABackend}}, args::Vararg{Any, N};
+                                    ndrange = nothing, workgroupsize = nothing) where {N}
+    Base.inferencebarrier(_kl_fwd)(config, kernel, ndrange, workgroupsize, args)
     return nothing
 end
 

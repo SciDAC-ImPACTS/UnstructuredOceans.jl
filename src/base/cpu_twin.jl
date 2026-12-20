@@ -97,6 +97,45 @@ function _twin_gpu_rt_args(args)
 end
 
 # ---------------------------------------------------------------------------
+# kernel launches of the GPU copies (compile time of Enzyme adjoints)
+# ---------------------------------------------------------------------------
+"""
+    ka_launch!(kernel, args...; ndrange, workgroupsize)
+
+Launch a KernelAbstractions kernel: `kernel(args...; ndrange, workgroupsize)`. Every kernel
+launch of the GPU copies of the twin files goes through it (`twin_include` rewrites them).
+Here it is that call and nothing else; the CUDA+Enzyme extension adds a method for CUDA
+kernels with Enzyme rules whose primal and rule bodies keep the launch code out of Enzyme's
+compilation (see `ext/UnstructuredOceansCUDAEnzymeExt.jl`): Enzyme compiles every
+differentiated launch into a host thunk, and without this each thunk infers, code-generates
+and optimises KernelAbstractions' and CUDA's launch code for that kernel again (~9 s per
+kernel launch site on the overflow adjoint). Same kernels, same arguments, same order.
+"""
+@inline ka_launch!(kernel, args::Vararg{Any, N}; kwargs...) where {N} = (kernel(args...; kwargs...); nothing)
+
+# a call argument that is the keyword `ndrange` (`ndrange=x`, or `; ndrange` / `; ndrange=x`)
+_has_ndrange(a) = (a isa Expr && a.head === :kw && a.args[1] === :ndrange) ||
+                  (a isa Expr && a.head === :parameters &&
+                   any(b -> b === :ndrange || _has_ndrange(b), a.args))
+# `f(args...; ndrange=...)` -> `ka_launch!(f, args...; ndrange=...)` everywhere in `ex`
+# (call expressions only: signatures of method definitions are left as they are)
+function _launch_rewrite(ex, KL)
+    ex isa Expr || return ex
+    if (ex.head === :function || ex.head === :(=) || ex.head === :->) && length(ex.args) >= 2 &&
+       (ex.head === :-> || _is_call_sig(ex.args[1]))
+        return Expr(ex.head, ex.args[1], Any[_launch_rewrite(a, KL) for a in ex.args[2:end]]...)
+    end
+    args = Any[_launch_rewrite(a, KL) for a in ex.args]
+    if ex.head === :call && length(args) >= 2 && args[1] !== KL && any(_has_ndrange, args[2:end])
+        f = args[1]; rest = args[2:end]
+        params = filter(a -> a isa Expr && a.head === :parameters, rest)
+        pos = filter(a -> !(a isa Expr && a.head === :parameters), rest)
+        return Expr(:call, KL, params..., f, pos...)
+    end
+    return Expr(ex.head, args...)
+end
+
+# ---------------------------------------------------------------------------
 # AST helpers
 # ---------------------------------------------------------------------------
 _strip_lnn(ex) = ex isa LineNumberNode
@@ -261,8 +300,10 @@ function twin_include(parent::Module, newfiles::Vector{String}, basefiles::Vecto
     Rgpu = Dict{Symbol, Symbol}(n => Symbol(n, :_gpu) for n in host)
 
     out = Any[]
+    KL = GlobalRef(@__MODULE__, :ka_launch!)
     for ex in newstmts
         n = _def_name(ex)
+        ex = _is_kernel(ex) ? ex : _launch_rewrite(ex, KL)      # GPU copies: launches via ka_launch!
         push!(out, (n !== nothing && n in host) ? _rename_def(ex, Rgpu) : ex)
     end
     for ex in basestmts
