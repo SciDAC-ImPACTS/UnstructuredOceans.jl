@@ -22,7 +22,9 @@
 
 Supertype of the scalar objectives [`ocn_run_loop_checkpointed!`](@ref)
 differentiates: [`SshSquared`](@ref), [`WeightedSum`](@ref), [`Misfit`](@ref),
-[`RegionTracerContent`](@ref) and [`TimeIntegrated`](@ref). A loss is
+[`RegionTracerContent`](@ref), [`SectionTransport`](@ref),
+[`BoundaryLayerDepth`](@ref), [`BottomTracer`](@ref), [`BottomDensity`](@ref),
+[`RegionHeatContent`](@ref) and [`TimeIntegrated`](@ref). A loss is
 evaluated on the state at the last time level (`Prog.*[end]`) by
 [`ocn_loss!`](@ref).
 """
@@ -84,6 +86,128 @@ end
 RegionTracerContent(mask, tracer::Integer) = RegionTracerContent{Int(tracer), typeof(mask)}(mask)
 
 """
+    SectionTransport(edges, signs)
+
+Volume transport across a section of edges (m³ s⁻¹; divide by 1e6 for Sv),
+``J = \\sum_{e \\in \\text{edges}} s_e\\, d_{v,e} \\sum_k \\bar h_{k,e}\\, u_{k,e}``,
+where `u = Prog.normalVelocity[end]`, ``d_{v,e}`` is `dvEdge`, ``\\bar h_{k,e}``
+is the mean of the layer thicknesses of the two cells of the edge (Omega's
+centred flux thickness) and the sum runs over the layers active in both cells.
+`edges` is an integer vector of edge indices and `signs` a `Float64` vector of
+±1 (the orientation of each edge's normal relative to the section's positive
+direction), both on the model's backend. Edges on the boundary (one cell
+missing) use the thickness of the existing cell. Works on the shallow-water and
+the multilayer paths.
+"""
+struct SectionTransport{E, S} <: AbstractLoss
+    edges::E
+    signs::S
+    function SectionTransport(edges, signs)
+        length(edges) == length(signs) ||
+            throw(DimensionMismatch("SectionTransport: $(length(edges)) edges, $(length(signs)) signs"))
+        return new{typeof(edges), typeof(signs)}(edges, signs)
+    end
+end
+
+"""
+    section_edges(mesh, inR; edge_mask=nothing) -> (edges, signs)
+
+The section of the edges between a set of cells `R` (`inR`, a host `Bool`
+vector over the cells) and the other cells: every edge with both cells present
+and exactly one of them in `R`, with sign `+1` when its first cell
+(`cellsOnEdge[1, e]`, the side the normal velocity points away from) is in `R`.
+[`SectionTransport`](@ref)`(edges, signs)` is then the volume transport out of
+`R` across the section. `edge_mask` (a host `Bool` vector over the edges)
+keeps only part of the cut, e.g. the edges of one strait when `R` is a whole
+basin. Returns host vectors (`Int32`, `Float64`); adapt them to the model's
+backend before building the loss.
+"""
+function section_edges(mesh, inR::AbstractVector{Bool}; edge_mask=nothing)
+    coe = Array(mesh.HorzMesh.Edges.cellsOnEdge)
+    nE = size(coe, 2)
+    edge_mask === nothing || length(edge_mask) == nE ||
+        throw(DimensionMismatch("section_edges: edge_mask has $(length(edge_mask)) entries, $nE edges"))
+    edges = Int32[]; signs = Float64[]
+    for e in 1:nE
+        c1, c2 = coe[1, e], coe[2, e]
+        (c1 > 0 && c2 > 0) || continue
+        inR[c1] == inR[c2] && continue
+        (edge_mask === nothing || edge_mask[e]) || continue
+        push!(edges, e); push!(signs, inR[c1] ? 1.0 : -1.0)
+    end
+    return edges, signs
+end
+
+"""
+    BoundaryLayerDepth(mask)
+
+KPP ocean surface boundary-layer depth (m),
+``J = \\sum_c m_c\\, h_{\\mathrm{OSBL},c}`` with `mask` a per-cell weight on the
+model's backend (e.g. `1/nCells` for the mean). Multilayer model with KPP only;
+the depth is the one `updateKPPFields` computed at the end of the last step
+(`L.a.kpp.osbl`, after the smoothing if it is on). The depth is interpolated
+between layers from the bulk Richardson number, so it is continuous in the
+state; its derivative changes where the boundary-layer index moves to another
+layer (piecewise smooth, see `OmegaKPP`).
+"""
+struct BoundaryLayerDepth{M} <: AbstractLoss
+    mask::M
+end
+
+"""
+    BottomTracer(mask, tracer::Integer)
+
+Tracer `tracer` in the deepest active layer of each cell (`maxLevelCell`),
+``J = \\sum_c m_c\\, \\phi_{l,\\,k_{\\max}(c),\\,c}`` (bottom-water property, e.g.
+the temperature of an overflow plume downstream of the sill). With
+`mask = areaCell · indicator / Σ(areaCell · indicator)` it is the area mean.
+"""
+struct BottomTracer{L, M} <: AbstractLoss
+    mask::M
+end
+BottomTracer(mask, tracer::Integer) = BottomTracer{Int(tracer), typeof(mask)}(mask)
+
+"""
+    BottomDensity(mask)
+
+In-situ density (kg m⁻³) of the deepest active layer of each cell,
+``J = \\sum_c m_c / v_{k_{\\max}(c),\\,c}`` with `v` the specific volume of the
+equation of state (`L.a.sv`, computed for the final state by the auxiliary
+state update at the end of the last step). Multilayer model only. Overflow:
+density of the plume downstream of the sill.
+"""
+struct BottomDensity{M} <: AbstractLoss
+    mask::M
+end
+
+"""
+    RegionHeatContent(mask, zmax; tracer=1, rho_cp=RhoSw*Cp0Sw)
+
+Heat content of the upper `zmax` metres of a region (J when `mask` is `areaCell`
+times the region indicator),
+``J = \\rho_0 c_p \\sum_c m_c \\sum_k f_{k,c}\\, h_{k,c}\\, T_{k,c}``,
+where ``f_{k,c} = \\min(1, \\max(0, (z_{\\max} - d_{k,c})/h_{k,c}))`` is the
+fraction of layer `k` above the depth `zmax`, ``d_{k,c}`` the depth of the top
+of the layer below the free surface (the sum of the thicknesses above it) and
+`T` the tracer `tracer` (conservative temperature). `zmax = Inf` gives the
+whole column. ``\\rho_0 c_p`` defaults to Omega's reference density times the
+TEOS-10 heat capacity. The partial layer is summed as ``(z_{\\max} - d_{k,c}) T_{k,c}``
+(branches, no division: no 0·∞ in the adjoint when `zmax = Inf`). The derivative is
+piecewise smooth: it changes where a layer interface crosses `zmax`.
+"""
+struct RegionHeatContent{L, M, P} <: AbstractLoss
+    mask::M
+    p::P            # [zmax, rho_cp] on the mask's backend (no scalar kernel arguments:
+                    # a Float64 field of a Duplicated loss is an Active GPU kernel argument)
+end
+function RegionHeatContent(mask, zmax::Real; tracer::Integer=1,
+                           rho_cp::Real=OmegaConstants.RhoSw * OmegaConstants.Cp0Sw)
+    p = similar(mask, Float64, 2)
+    copyto!(p, [Float64(zmax), Float64(rho_cp)])
+    return RegionHeatContent{Int(tracer), typeof(mask), typeof(p)}(mask, p)
+end
+
+"""
     TimeIntegrated(loss::AbstractLoss)
 
 ``J = \\sum_{n=1}^{N} J_{\\text{loss}}(x^n)``: `loss` evaluated after every one
@@ -140,6 +264,74 @@ end
     end
 end
 
+@kernel function loss_section_transport!(acc, u, h, edges, signs, geo, minLC, maxLC, nE, N)
+    @inbounds begin
+        cellsOnEdge, dvEdge = geo
+        a = acc[1]
+        for j = 1:nE
+            e = edges[j]
+            c1 = cellsOnEdge[1, e]; c2 = cellsOnEdge[2, e]
+            ca = c1 > 0 ? c1 : c2
+            cb = c2 > 0 ? c2 : c1
+            kmin = max(minLC[ca], minLC[cb]); kmax = min(maxLC[ca], maxLC[cb])
+            s = 0.0
+            for k = 1:N
+                if k >= kmin && k <= kmax
+                    s += 0.5 * (h[k, ca] + h[k, cb]) * u[k, e]
+                end
+            end
+            a = a + signs[j] * dvEdge[e] * s
+        end
+        acc[1] = a
+    end
+end
+
+@kernel function loss_bottom_tracer!(acc, tr, mask, maxLC, ::Val{L}, nC) where {L}
+    @inbounds begin
+        a = acc[1]
+        for c = 1:nC
+            a = a + mask[c] * tr[L, maxLC[c], c]
+        end
+        acc[1] = a
+    end
+end
+
+@kernel function loss_bottom_density!(acc, sv, mask, maxLC, nC)
+    @inbounds begin
+        a = acc[1]
+        for c = 1:nC
+            a = a + mask[c] / sv[maxLC[c], c]
+        end
+        acc[1] = a
+    end
+end
+
+@kernel function loss_heat_content!(acc, tr, h, mask, minLC, maxLC, p, ::Val{L},
+                                    nC, N) where {L}
+    @inbounds begin
+        zmax = p[1]; rho_cp = p[2]
+        b = 0.0
+        for c = 1:nC
+            s = 0.0
+            d = 0.0                       # depth of the top of layer k
+            for k = 1:N
+                if k >= minLC[c] && k <= maxLC[c]
+                    hk = h[k, c]
+                    r = zmax - d          # thickness of layer k above zmax, if positive
+                    if r >= hk
+                        s += hk * tr[L, k, c]
+                    elseif r > 0.0
+                        s += r * tr[L, k, c]
+                    end
+                    d += hk
+                end
+            end
+            b = b + mask[c] * s
+        end
+        acc[1] = acc[1] + rho_cp * b
+    end
+end
+
 """
     ocn_loss!(acc, loss::AbstractLoss, model::OceanModel)
 
@@ -176,6 +368,58 @@ function ocn_loss!(acc, loss::RegionTracerContent{L}, model) where {L}
     loss_tracer_content!(KernelAbstractions.get_backend(h), 1)(acc, tr, h, loss.mask,
                                                               VM.minLevelCell, VM.maxLevelCell,
                                                               Val(L), nC, N, ndrange=1)
+    return nothing
+end
+
+function ocn_loss!(acc, loss::SectionTransport, model)
+    u = model.Prog.normalVelocity[end]; h = model.Prog.layerThickness[end]
+    VM = model.Mesh.VertMesh; E = model.Mesh.HorzMesh.Edges
+    N = size(h, 1)
+    # MeshArrays (inactive): passed as plain arrays, dvEdge would be shadowed by itself
+    # (the shadow model aliases the mesh) and the adjoint would be added into the mesh
+    loss_section_transport!(KernelAbstractions.get_backend(h), 1)(
+        acc, u, h, loss.edges, loss.signs, MeshArrays((E.cellsOnEdge, E.dvEdge)), VM.minLevelCell,
+        VM.maxLevelCell, length(loss.edges), N, ndrange=1)
+    return nothing
+end
+
+_layered_a(model, what) = haskey(model.physics, :layered) ? model.physics.layered.a :
+    throw(ArgumentError("$what needs the Omega multilayer model"))
+
+function ocn_loss!(acc, loss::BoundaryLayerDepth, model)
+    a = _layered_a(model, "BoundaryLayerDepth")
+    haskey(a, :kpp) || throw(ArgumentError("BoundaryLayerDepth: KPP is off in this configuration"))
+    x = a.kpp.osbl
+    length(loss.mask) == length(x) || throw(DimensionMismatch("BoundaryLayerDepth mask"))
+    loss_wsum!(KernelAbstractions.get_backend(x), 1)(acc, x, loss.mask, length(x), ndrange=1)
+    return nothing
+end
+
+function ocn_loss!(acc, loss::BottomTracer{L}, model) where {L}
+    tr = model.Prog.tracers[end]
+    VM = model.Mesh.VertMesh
+    nC = size(tr, 3)
+    1 <= L <= size(tr, 1) || throw(ArgumentError("BottomTracer: no tracer $L"))
+    loss_bottom_tracer!(KernelAbstractions.get_backend(tr), 1)(acc, tr, loss.mask, VM.maxLevelCell,
+                                                              Val(L), nC, ndrange=1)
+    return nothing
+end
+
+function ocn_loss!(acc, loss::BottomDensity, model)
+    sv = _layered_a(model, "BottomDensity").sv
+    VM = model.Mesh.VertMesh
+    loss_bottom_density!(KernelAbstractions.get_backend(sv), 1)(acc, sv, loss.mask, VM.maxLevelCell,
+                                                               size(sv, 2), ndrange=1)
+    return nothing
+end
+
+function ocn_loss!(acc, loss::RegionHeatContent{L}, model) where {L}
+    tr = model.Prog.tracers[end]; h = model.Prog.layerThickness[end]
+    VM = model.Mesh.VertMesh
+    N, nC = size(h)
+    1 <= L <= size(tr, 1) || throw(ArgumentError("RegionHeatContent: no tracer $L"))
+    loss_heat_content!(KernelAbstractions.get_backend(h), 1)(acc, tr, h, loss.mask, VM.minLevelCell,
+                                                            VM.maxLevelCell, loss.p, Val(L), nC, N, ndrange=1)
     return nothing
 end
 

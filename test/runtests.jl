@@ -103,6 +103,10 @@ end
             # (sphere rotation/nondivergent with FCT and order 2, merry_go_round;
             # FCT switch log, correlated tracers, backward transport; Phase 2)
             include_isolated("enzyme/test_Enzyme_polaris_tracers.jl")
+            # physical losses (SectionTransport, BoundaryLayerDepth, BottomTracer,
+            # BottomDensity, RegionHeatContent) and the mesh-unchanged check of the
+            # reverse pass (Phases 3-4)
+            include_isolated("enzyme/test_Enzyme_physical_losses.jl")
         end
     end
 end
