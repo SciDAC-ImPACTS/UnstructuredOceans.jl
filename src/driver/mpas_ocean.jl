@@ -21,14 +21,18 @@ function ocn_run(config_fp, arch::AbstractArchitecture = CPU())
     dt_seconds = Dates.value(Millisecond(Setup.timeManager.timeStep)) / 1000
     integrator = UnstructuredOceans.integrator_from_config(Setup.config, dt_seconds)
     println("Time integrator: $integrator")
-    if integrator <: UnstructuredOceans.SplitExplicitRK2
+    physics = ocn_physics(Setup.config, Setup.mesh)
+    println("Physics: ", physics)
+    layered = get(physics, :layered, nothing)
+    if layered !== nothing
+        # Omega SplitExplicitRK2Stepper::prepareFirstStep, multilayer (cold start)
+        UnstructuredOceans.layered_init!(layered, Prog, Setup.mesh, timestep)
+    elseif integrator <: UnstructuredOceans.SplitExplicitRK2
         # Omega SplitExplicitRK2Stepper::initializeStateFromInput (cold start)
         UnstructuredOceans.split_explicit_init!(Prog, Setup.mesh)
     end
-    physics = ocn_physics(Setup.config, Setup.mesh)
-    println("Physics: ", physics)
     simTime = KA.zeros(backend, Float64, 1)   # seconds since start, on device
-    output_ds = io_initialize(Setup, Prog)
+    output_ds = io_initialize(Setup, Prog; layered=layered)
     ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simulationAlarm, outputAlarm;
                  output_ds=output_ds, physics=physics, simTime=simTime)
     io_finalize(output_ds)

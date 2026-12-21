@@ -40,8 +40,9 @@ module UnstructuredOceans
 
     include("ocn/Operators.jl")
 
-    # Milestone 3 (Omega port): standalone column physics, not yet wired into
-    # the tendencies/stepper (OmegaConstants is included above, before OmegaConfig)
+    # Milestone 3 (Omega port): column physics, used by the multilayer
+    # split-explicit dynamics in forward/omega_layered.jl (OmegaConstants is
+    # included above, before OmegaConfig)
     include("base/TriDiagSolvers.jl")
     include("ocn/OmegaEos.jl")
     include("ocn/OmegaVertCoord.jl")
@@ -64,6 +65,7 @@ module UnstructuredOceans
     include("forward/init.jl")
     include("forward/physics_options.jl")
     include("forward/time_integration.jl")
+    include("forward/omega_layered.jl")
     include("forward/run_loop.jl")
 
     ###

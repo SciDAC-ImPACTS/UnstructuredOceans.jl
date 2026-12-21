@@ -150,7 +150,12 @@ function PrognosticVars(config::GlobalConfig, mesh::Mesh; backend=KA.CPU())
     # TO DO: check that the input file only has one time level 
     # broadcast the input value across all the time levels in the Prog struct
     normalVelocity[:,:] .= MPASMesh.read_first_time(input["normalVelocity"], 2)
-    layerThickness[:,:] .= MPASMesh.read_first_time(input["layerThickness"], 2)
+    # Omega's prognostic layer variable is the pseudo-thickness; the multilayer
+    # dynamics read it explicitly (Polaris also writes the geometric
+    # `layerThickness`, which differs from it unless the density is RhoSw)
+    thick_name = omega_layered_config(config, nVertLevels) && haskey(input, "PseudoThickness") ?
+                 "PseudoThickness" : "layerThickness"
+    layerThickness[:,:] .= MPASMesh.read_first_time(input[thick_name], 2)
     if haskey(input, "ssh")
         ssh[:] .= MPASMesh.read_first_time(input["ssh"], 1)
     else

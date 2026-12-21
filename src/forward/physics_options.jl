@@ -14,7 +14,10 @@ source terms) and `thicknessForcings` (thickness source terms).
 
 - MPAS-style configs keep the historical behaviour: linear Coriolis plus wind
   forcing (a no-op when wind stress is off).
-- Omega configs (`omega.yml`) follow Omega's `Tendencies` switches. A switch that
+- Omega configs (`omega.yml`) with more than one layer and the
+  `SplitExplicitRK2` stepper run Omega's multilayer dynamics: the tuple is
+  `(layered = OmegaLayered(...),)` (see [`ocn_physics_layered`](@ref)).
+- Other Omega configs (`omega.yml`) follow Omega's `Tendencies` switches. A switch that
   would change the velocity, thickness or (transported) tracer solution but is not
   yet ported raises an error, so a run never silently differs from Omega's physics.
 
@@ -34,6 +37,8 @@ function ocn_physics(Config::GlobalConfig, Mesh)
     T = get(O, "Tendencies", Dict{Any,Any}())
     on(key, d=T; default=false) = Bool(get(d, key, default))
     nLayers = Mesh.VertMesh.nVertLevels
+    # multilayer split-explicit dynamics (Milestone 3, forward/omega_layered.jl)
+    omega_layered_config(Config, nLayers) && return ocn_physics_layered(Config, Mesh)
 
     unsupported = String[]
     check(cond, what) = cond && push!(unsupported, what)

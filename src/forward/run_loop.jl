@@ -112,7 +112,8 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
         if is_ringing(outputAlarm)
             if output_ds !== nothing
                 frame += 1
-                io_write_timestep(output_ds, Setup, Prog, frame)
+                io_write_timestep(output_ds, Setup, Prog, frame;
+                                  layered=get(physics, :layered, nothing))
                 last_written = clock.currTime
             end
             reset!(outputAlarm)
@@ -122,7 +123,8 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
     # Capture the final state if it wasn't already written at a checkpoint
     if output_ds !== nothing && clock.currTime != last_written
         frame += 1
-        io_write_timestep(output_ds, Setup, Prog, frame)
+        io_write_timestep(output_ds, Setup, Prog, frame;
+                                  layered=get(physics, :layered, nothing))
     end
 
     elapsed = time() - t_start

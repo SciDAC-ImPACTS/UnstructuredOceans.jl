@@ -236,7 +236,7 @@ Returns the open dataset so subsequent frames can be streamed in with
 [`io_write_timestep`](@ref) and closed with [`io_finalize`](@ref).
 """
 function io_initialize(Setup::ModelSetup,
-                       Prog::PrognosticVars)
+                       Prog::PrognosticVars; layered=nothing)
 
     Mesh = Adapt.adapt_structure(KA.CPU(), Setup.mesh)
     Prog = Adapt.adapt_structure(KA.CPU(), Prog)
@@ -248,7 +248,7 @@ function io_initialize(Setup::ModelSetup,
     output_filename = config_get(outputConfig, "filename_template")
 
     if config_get(outputConfig, "naming", "mpas") == "omega"
-        return io_initialize_omega(output_filename, Setup, Mesh, Prog)
+        return io_initialize_omega(output_filename, Setup, Mesh, Prog; layered=layered)
     end
 
     ds = NCDataset(output_filename, "c")
@@ -334,7 +334,7 @@ open dataset `ds` at the given (1-based) `frame` index.
 function io_write_timestep(ds::NCDataset,
                           Setup::ModelSetup,
                           Prog::PrognosticVars,
-                          frame::Int)
+                          frame::Int; layered=nothing)
 
     Prog  = Adapt.adapt_structure(KA.CPU(), Prog)
     clock = Setup.timeManager
@@ -342,7 +342,9 @@ function io_write_timestep(ds::NCDataset,
     t = Float64(Dates.value(Second(clock.currTime - clock.startTime)))
 
     if get(ds.attrib, "naming", "mpas") == "omega"
-        return io_write_omega_record(ds, Prog, t, frame)
+        # Omega-named files are appended to (the multilayer runs, like Omega's
+        # History stream, have no initial record)
+        return io_write_omega_record(ds, Prog, t, ds.dim["time"] + 1; layered=layered)
     end
 
     ds["time"][frame]              = t
@@ -373,7 +375,7 @@ end
 # For the constant-density shallow-water configurations the Julia model runs,
 # Omega's pseudo-thickness equals the geometric layer thickness.
 # ---------------------------------------------------------------------------
-function io_initialize_omega(output_filename, Setup::ModelSetup, Mesh, Prog)
+function io_initialize_omega(output_filename, Setup::ModelSetup, Mesh, Prog; layered=nothing)
     clock = Setup.timeManager
     @unpack HorzMesh, VertMesh = Mesh
     nCells = HorzMesh.PrimaryCells.nCells
@@ -414,11 +416,71 @@ function io_initialize_omega(output_filename, Setup::ModelSetup, Mesh, Prog)
         ds.attrib["tracer_names"] = join(names, ",")
     end
 
+    if layered !== nothing
+        # multilayer runs write what the History stream's Contents ask for, and
+        # (as Omega) only at the output alarms, not the initial state
+        contents = string.(config_get(config_get(Setup.config.streams, "output"), "contents", Any[]))
+        io_define_layered!(ds, Setup, Mesh, contents)
+        return ds
+    end
     io_write_omega_record(ds, Prog, 0.0, 1)
     return ds
 end
 
-function io_write_omega_record(ds::NCDataset, Prog, t::Float64, frame::Int)
+# Omega History-stream fields written by the multilayer runs, by Contents group
+# (name, dims, units, long_name, getter(L) -> device array)
+const _LAYERED_FIELDS = Dict(
+    "GeomZMid" => [("GeomZMid", ("NVertLayers", "NCells"), "m", "geometric height of layer midpoints", L -> L.a.zMid)],
+    "GeomZInterface" => [("GeomZInterface", ("NVertLayersP1", "NCells"), "m", "geometric height of layer interfaces", L -> L.a.zInt)],
+    "SshCell" => [("SshCell", ("NCells",), "m", "sea surface height", L -> L.a.sshCell)],
+    "Eos" => [("SpecVol", ("NVertLayers", "NCells"), "m3 kg-1", "specific volume", L -> L.a.sv),
+              ("SpecVolDCt", ("NVertLayers", "NCells"), "m3 kg-1 K-1", "derivative of specific volume with respect to conservative temperature", L -> L.a.svDCt),
+              ("SpecVolDSa", ("NVertLayers", "NCells"), "m3 kg-1", "derivative of specific volume with respect to absolute salinity (per g kg-1)", L -> L.a.svDSa),
+              ("SpecVolDP", ("NVertLayers", "NCells"), "m3 kg-1 Pa-1", "derivative of specific volume with respect to pressure", L -> L.a.svDP),
+              ("BruntVaisalaFreqSq", ("NVertLayersP1", "NCells"), "s-2", "squared Brunt-Vaisala frequency", L -> L.a.bvf),
+              ("DepthMeanSpecificVolume", ("NCells",), "m3 kg-1", "depth-mean specific volume", L -> L.a.dmsv),
+              ("SurfacePressure", ("NCells",), "Pa", "surface pressure", L -> L.a.sfcP)],
+    "AuxiliaryState" => [("KineticEnergyCell", ("NVertLayers", "NCells"), "m2 s-2", "kinetic energy of horizontal velocity on cells", L -> L.a.keCell),
+                         ("MeanPseudoThickEdge", ("NVertLayers", "NEdges"), "m", "mean pseudo-thickness on edges", L -> L.a.meanHEdge),
+                         ("FluxPseudoThickEdge", ("NVertLayers", "NEdges"), "m", "flux pseudo-thickness on edges", L -> L.a.fluxHEdge)],
+)
+
+function io_define_layered!(ds, Setup, Mesh, contents)
+    nV = Mesh.VertMesh.nVertLevels
+    haskey(ds.dim, "NVertLayersP1") || defDim(ds, "NVertLayersP1", nV + 1)
+    fields = Any[]
+    for g in contents
+        for (name, dims, units, long, getter) in get(_LAYERED_FIELDS, g, ())
+            haskey(ds, name) && continue
+            if name == "SshCell"
+                push!(fields, (name, getter)); continue      # already defined
+            end
+            defVar(ds, name, Float64, (dims..., "time");
+                   attrib = ["units" => units, "long_name" => long])
+            push!(fields, (name, getter))
+        end
+    end
+    # Forcing: the (constant) surface stress read from the forcing stream
+    if "Forcing" in contents && config_has(Setup.config.streams, "forcing")
+        fp = config_get(config_get(Setup.config.streams, "forcing"), "filename_template")
+        fd = MPASMesh.open_model_dataset(fp)
+        for n in ("SfcStressZonal", "SfcStressMeridional")
+            haskey(fd, n) || continue
+            v = Array{Float64}(MPASMesh.read_first_time(fd[n], 1))
+            defVar(ds, n, Float64, ("NCells", "time");
+                   attrib = ["units" => "N m-2",
+                             "long_name" => n == "SfcStressZonal" ? "zonal surface stress" :
+                                                                    "meridional surface stress"])
+            push!(fields, (n, _ -> v))
+        end
+        close(fd)
+    end
+    _LAYERED_WRITERS[objectid(ds)] = fields
+    return nothing
+end
+const _LAYERED_WRITERS = Dict{UInt, Any}()
+
+function io_write_omega_record(ds::NCDataset, Prog, t::Float64, frame::Int; layered=nothing)
     ds["time"][frame] = t
     ds["NormalVelocity"][:, :, frame]  = Prog.normalVelocity[end]
     ds["PseudoThickness"][:, :, frame] = Prog.layerThickness[end]
@@ -427,6 +489,16 @@ function io_write_omega_record(ds::NCDataset, Prog, t::Float64, frame::Int)
         tr = Prog.tracers[end]
         for (l, name) in enumerate(split(ds.attrib["tracer_names"], ","))
             ds[name][:, :, frame] = tr[l, :, :]
+        end
+    end
+    if layered !== nothing
+        for (name, getter) in get(_LAYERED_WRITERS, objectid(ds), ())
+            v = Array(getter(layered))
+            if ndims(v) == 1
+                ds[name][:, frame] = v
+            else
+                ds[name][:, :, frame] = v
+            end
         end
     end
     return nothing

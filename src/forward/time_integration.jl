@@ -743,7 +743,13 @@ function ocn_timestep(timestep,
                       mixing=(UnstructuredOceans.NormalVelocity.Del2,),
                       viscDel2=nothing,
                       simTime=nothing,
+                      layered=nothing,
                       nthreads=DEFAULT_NTHREADS) where {NIter, NBtr, NCor}
+    # Omega multilayer dynamics (forward/omega_layered.jl)
+    layered === nothing ||
+        return layered_step!(layered, timestep, Prog, Diag, Tend, Mesh,
+                             SplitExplicitRK2{NIter, NBtr, NCor}; viscDel2=viscDel2,
+                             simTime=simTime, nthreads=nthreads)
     NVel = UnstructuredOceans.NormalVelocity
     backend = KernelAbstractions.get_backend(Prog.ssh[end])
     # Omega initializeNextState: Next <- Cur for every prognostic field
