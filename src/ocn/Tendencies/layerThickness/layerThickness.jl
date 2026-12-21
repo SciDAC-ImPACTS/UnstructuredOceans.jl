@@ -1,6 +1,6 @@
 module LayerThickness
 
-export compute_layer_thickness_tendency!
+export compute_layer_thickness_tendency!, ManufacturedThicknessForcing
 
 using UnPack
 using KernelAbstractions 
@@ -11,11 +11,14 @@ using UnstructuredOceans: TendencyVars, PrognosticVars, DiagnosticVars, Mesh, Ze
 const KA = KernelAbstractions
 
 include("horizontal_advection.jl")
+include("manufactured_solution.jl")
 
 function compute_layer_thickness_tendency!(Tend::TendencyVars,
                                         Prog::PrognosticVars,
                                         Diag::DiagnosticVars,
                                         Mesh::Mesh;
+                                        thicknessForcings::Tuple=(),
+                                        stageTime=nothing,
                                         nthreads=DEFAULT_NTHREADS)
     backend = KA.get_backend(Tend.tendLayerThickness)
     nCells = Mesh.HorzMesh.PrimaryCells.nCells
@@ -26,6 +29,11 @@ function compute_layer_thickness_tendency!(Tend::TendencyVars,
     # compute horizontal advection of layer thickness
     horizontal_advection_tendency!(
         Tend, Prog, Diag, Mesh; nthreads=nthreads)
+
+    # source terms dispatched by type (compile-time tuple, AD-safe)
+    for forcing in thicknessForcings
+        thickness_forcing_tendency!(Tend, Mesh, forcing; stageTime=stageTime, nthreads=nthreads)
+    end
 end
 
 end

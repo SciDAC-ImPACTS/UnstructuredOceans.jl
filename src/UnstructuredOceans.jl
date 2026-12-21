@@ -1,7 +1,8 @@
 module UnstructuredOceans
 
     export ocn_run_loop, ocn_run_loop_fwd!, ocn_run_loop_checkpointed!, ocn_loss, OceanModel, ocn_step!, ocn_init, ocn_init_shadows, ocn_init_alarms, is_ringing, advance!, ocn_timestep, change_time_step!, reset!
-    export RungeKutta4, ForwardEuler, parse_integrator
+    export RungeKutta4, ForwardEuler, ForwardBackward, UnsplitRK2, SplitExplicitRK2, parse_integrator,
+           integrator_from_config, split_explicit_init!, ocn_physics
     export write_netcdf, io_initialize, io_write_timestep, io_finalize
     export Clock, OneTimeAlarm, PeriodicAlarm
 
@@ -27,6 +28,7 @@ module UnstructuredOceans
     # include infrastructure code
     # (Should all of this just be it's own module which is imported here?)
     include("infra/Config.jl")
+    include("infra/OmegaConfig.jl")
     include("infra/TimeManager.jl")
     include("infra/MPASMesh/MPASMesh.jl")
     include("infra/ModelSetup.jl")
@@ -45,6 +47,7 @@ module UnstructuredOceans
     include("ocn/Tendencies/layerThickness/layerThickness.jl")
 
     include("forward/init.jl")
+    include("forward/physics_options.jl")
     include("forward/time_integration.jl")
     include("forward/run_loop.jl")
 

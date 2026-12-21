@@ -7,9 +7,11 @@ export VerticalMesh
 # Constants.jl
 export Constants
 # ForcingVars.jl
-export ForcingVars
+export ForcingVars, manufactured_params
 # HorzMesh.jl
 export Cell, Edge, Vertex, read_horz_mesh, HorzMesh
+# ModelDataset.jl (MPAS/Omega name-agnostic NetCDF access)
+export ModelDataset, open_model_dataset, naming, global_attrib, read_first_time
 
 using Accessors
 using NCDatasets
@@ -57,6 +59,7 @@ function Adapt.adapt_structure(backend, x::Mesh)
                 Adapt.adapt(backend, x.Forcing))
 end
 
+include("../ModelDataset.jl")
 include("Constants.jl")
 include("ForcingVars.jl")
 include("HorzMesh.jl")

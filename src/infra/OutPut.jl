@@ -50,7 +50,7 @@ function write_netcdf(Setup::ModelSetup,
     defDim(ds,"maxEdges", maxEdges)
     defDim(ds,"TWO", TWO)
    
-    dt = convert(Float64,Second(clock.timeStep).value) 
+    dt = Dates.value(Millisecond(clock.timeStep)) / 1000 
     # define timestep as global attribute
     ds.attrib["dt"] = dt
     
@@ -164,7 +164,7 @@ function write_netcdf(Setup::ModelSetup,
     defDim(ds,"maxEdges", maxEdges)
     defDim(ds,"TWO", TWO)
 
-    dt = convert(Float64,Second(clock.timeStep).value) 
+    dt = Dates.value(Millisecond(clock.timeStep)) / 1000 
     # define timestep as global attribute
     ds.attrib["dt"] = dt
 
@@ -247,6 +247,10 @@ function io_initialize(Setup::ModelSetup,
     outputConfig    = config_get(config.streams, "output")
     output_filename = config_get(outputConfig, "filename_template")
 
+    if config_get(outputConfig, "naming", "mpas") == "omega"
+        return io_initialize_omega(output_filename, Setup, Mesh, Prog)
+    end
+
     ds = NCDataset(output_filename, "c")
 
     @unpack HorzMesh, VertMesh = Mesh
@@ -267,7 +271,7 @@ function io_initialize(Setup::ModelSetup,
     defDim(ds, "maxEdges",   maxEdges)
     defDim(ds, "TWO",        TWO)
 
-    dt = convert(Float64, Second(clock.timeStep).value)
+    dt = Dates.value(Millisecond(clock.timeStep)) / 1000
     ds.attrib["dt"] = dt
 
     # Coordinate variables
@@ -337,6 +341,10 @@ function io_write_timestep(ds::NCDataset,
 
     t = Float64(Dates.value(Second(clock.currTime - clock.startTime)))
 
+    if get(ds.attrib, "naming", "mpas") == "omega"
+        return io_write_omega_record(ds, Prog, t, frame)
+    end
+
     ds["time"][frame]              = t
     ds["ssh"][:, frame]            = Prog.ssh[end]
     ds["layerThickness"][:, :, frame] = Prog.layerThickness[end]
@@ -355,3 +363,53 @@ function io_finalize(ds::NCDataset)
     return nothing
 end
 
+
+# ---------------------------------------------------------------------------
+# Omega-format history output (used when the run is driven by an Omega yaml).
+# Names, dimension order and time convention follow what Omega writes and what
+# Polaris reads back: `time` holds seconds since the start of the run, and the
+# fields are NormalVelocity / PseudoThickness / SshCell. Julia's column-major
+# dims are the reverse of the file's C-order dims (time, NEdges, NVertLayers).
+# For the constant-density shallow-water configurations the Julia model runs,
+# Omega's pseudo-thickness equals the geometric layer thickness.
+# ---------------------------------------------------------------------------
+function io_initialize_omega(output_filename, Setup::ModelSetup, Mesh, Prog)
+    clock = Setup.timeManager
+    @unpack HorzMesh, VertMesh = Mesh
+    nCells = HorzMesh.PrimaryCells.nCells
+    nEdges = HorzMesh.Edges.nEdges
+    nVertLayers = VertMesh.nVertLevels
+
+    ds = NCDataset(output_filename, "c")
+    ds.attrib["naming"] = "omega"
+    ds.attrib["Conventions"] = "CF-1.8"
+    ds.attrib["source"] = "UnstructuredOceans.jl"
+
+    defDim(ds, "time", Inf)
+    defDim(ds, "NCells", nCells)
+    defDim(ds, "NEdges", nEdges)
+    defDim(ds, "NVertLayers", nVertLayers)
+
+    start = Dates.format(clock.startTime, "yyyy-mm-dd HH:MM:SS")
+    defVar(ds, "time", Float64, ("time",);
+           attrib = ["units" => "seconds since $start", "calendar" => "noleap",
+                     "long_name" => "time", "standard_name" => "time"])
+    defVar(ds, "NormalVelocity", Float64, ("NVertLayers", "NEdges", "time");
+           attrib = ["units" => "m s-1",
+                     "long_name" => "velocity component normal to each edge"])
+    defVar(ds, "PseudoThickness", Float64, ("NVertLayers", "NCells", "time");
+           attrib = ["units" => "m", "long_name" => "pseudo-thickness of each layer"])
+    defVar(ds, "SshCell", Float64, ("NCells", "time");
+           attrib = ["units" => "m", "long_name" => "sea surface height"])
+
+    io_write_omega_record(ds, Prog, 0.0, 1)
+    return ds
+end
+
+function io_write_omega_record(ds::NCDataset, Prog, t::Float64, frame::Int)
+    ds["time"][frame] = t
+    ds["NormalVelocity"][:, :, frame]  = Prog.normalVelocity[end]
+    ds["PseudoThickness"][:, :, frame] = Prog.layerThickness[end]
+    ds["SshCell"][:, frame]            = Prog.ssh[end]
+    return nothing
+end

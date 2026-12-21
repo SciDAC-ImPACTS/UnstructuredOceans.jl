@@ -63,6 +63,13 @@ mutable struct DiagnosticVars{F <: AbstractFloat, FV2 <: AbstractArray{F,2}}
     # dim: (nVertLevels, nVertices)
     potentialVorticityVertex::FV2
 
+    # var: Laplacian of velocity on edges, and its divergence / curl, used by the
+    #      biharmonic (del4) viscosity (Omega VelocityDel2AuxVars)
+    # dim: (nVertLevels, nEdges) / (nVertLevels, nCells) / (nVertLevels, nVertices)
+    del2Edge::FV2
+    del2DivCell::FV2
+    del2RelVortVertex::FV2
+
     #= Performance Note:
     # ###########################################################
     #  While these can be stored as diagnostic variales I don't
@@ -86,12 +93,15 @@ mutable struct DiagnosticVars{F <: AbstractFloat, FV2 <: AbstractArray{F,2}}
                             relativeVorticity::AT2D,
                             kineticEnergyCell::AT2D,
                             layerThicknessVertex::AT2D,
-                            potentialVorticityVertex::AT2D) where {AT2D}
+                            potentialVorticityVertex::AT2D,
+                            del2Edge::AT2D,
+                            del2DivCell::AT2D,
+                            del2RelVortVertex::AT2D) where {AT2D}
         # pack all the arguments into a tuple for type and backend checking
         args = (layerThicknessEdge, thicknessFlux,
                 velocityDivCell, relativeVorticity,
                 kineticEnergyCell, layerThicknessVertex,
-                potentialVorticityVertex)
+                potentialVorticityVertex, del2Edge, del2DivCell, del2RelVortVertex)
 
         # check the type names; irrespective of type parameters
         # (e.g. `Array` instead of `Array{Float64, 1}`)
@@ -107,7 +117,8 @@ mutable struct DiagnosticVars{F <: AbstractFloat, FV2 <: AbstractArray{F,2}}
                         relativeVorticity,
                         kineticEnergyCell,
                         layerThicknessVertex,
-                        potentialVorticityVertex)
+                        potentialVorticityVertex,
+                        del2Edge, del2DivCell, del2RelVortVertex)
     end
 end
 
@@ -133,6 +144,9 @@ function DiagnosticVars(Mesh::Mesh; backend=KA.CPU())
     kineticEnergyCell = KA.zeros(backend, Float64, nVertLevels, nCells)
     layerThicknessVertex = KA.zeros(backend, Float64, nVertLevels, nVertices)
     potentialVorticityVertex = KA.zeros(backend, Float64, nVertLevels, nVertices)
+    del2Edge          = KA.zeros(backend, Float64, nVertLevels, nEdges)
+    del2DivCell       = KA.zeros(backend, Float64, nVertLevels, nCells)
+    del2RelVortVertex = KA.zeros(backend, Float64, nVertLevels, nVertices)
 
     DiagnosticVars(layerThicknessEdge,
                    thicknessFlux,
@@ -140,7 +154,8 @@ function DiagnosticVars(Mesh::Mesh; backend=KA.CPU())
                    relativeVorticity,
                    kineticEnergyCell,
                    layerThicknessVertex,
-                   potentialVorticityVertex)
+                   potentialVorticityVertex,
+                   del2Edge, del2DivCell, del2RelVortVertex)
 end
 
 function Adapt.adapt_structure(to, x::DiagnosticVars)
@@ -150,7 +165,10 @@ function Adapt.adapt_structure(to, x::DiagnosticVars)
                           Adapt.adapt(to, x.relativeVorticity),
                           Adapt.adapt(to, x.kineticEnergyCell),
                           Adapt.adapt(to, x.layerThicknessVertex),
-                          Adapt.adapt(to, x.potentialVorticityVertex))
+                          Adapt.adapt(to, x.potentialVorticityVertex),
+                          Adapt.adapt(to, x.del2Edge),
+                          Adapt.adapt(to, x.del2DivCell),
+                          Adapt.adapt(to, x.del2RelVortVertex))
 end
 
 function diagnostic_compute!(Mesh::Mesh,

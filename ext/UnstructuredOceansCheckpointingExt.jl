@@ -60,7 +60,8 @@ function _with_viscosity_shadow(model::OceanModel{TS}, d_model::OceanModel) wher
         return model, d_model
     end
     ν0 = copy(ν === nothing ? model.Mesh.HorzMesh.Edges.momentumDel2 : ν)
-    mk(M, ν_) = OceanModel(TS, M.Prog, M.Diag, M.Tend, M.Mesh, M.dt; viscDel2 = ν_)
+    mk(M, ν_) = OceanModel(TS, M.Prog, M.Diag, M.Tend, M.Mesh, M.dt; viscDel2 = ν_,
+                           simTime = M.simTime, physics = M.physics)
     return mk(model, ν0), mk(d_model, zero(ν0))
 end
 

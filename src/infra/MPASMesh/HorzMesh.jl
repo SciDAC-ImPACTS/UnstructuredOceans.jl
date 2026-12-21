@@ -104,6 +104,10 @@ end
     # classified Active by Enzyme under reverse-mode AD ("Active kernel arguments
     # not supported on GPU"); an array sourced from the Const mesh is inactive.
     momentumDel2::FV
+
+    # biharmonic (del4) momentum viscosity, [ViscDel4 [m^4 s^-1], DivFactor];
+    # ViscDel4 = 0 means the term is inactive. Device array for the same reason.
+    momentumDel4::FV
 end
 
 ###
@@ -272,7 +276,8 @@ function read_dual_mesh(ds)
               kiteAreasOnVertex = kiteAreasOnVertex)
 end
 
-function read_edge_info(ds; momentumDel2::Float64 = 0.0)
+function read_edge_info(ds; momentumDel2::Float64 = 0.0,
+                        momentumDel4::Float64 = 0.0, del4DivFactor::Float64 = 1.0)
 
     # dimension data
     nEdges = ds.dim["nEdges"]
@@ -323,7 +328,8 @@ function read_edge_info(ds; momentumDel2::Float64 = 0.0)
           angleEdge = angleEdge,
           boundaryEdge = boundaryEdge,
           # wrap scalar viscosity in a 1-element array (see Edges struct comment)
-          momentumDel2 = [momentumDel2])
+          momentumDel2 = [momentumDel2],
+          momentumDel4 = [momentumDel4, del4DivFactor])
 end
 
 function sign_index_field!(primaryCells::PrimaryCells, edges::Edges)
@@ -383,13 +389,15 @@ Wind-stress forcing now lives in [`ForcingVars`](@ref) on the [`Mesh`](@ref),
 built separately (see `ocn_setup_mesh`), not on the horizontal mesh.
 """
 function read_horz_mesh(meshPath::String; backend=KA.CPU(),
-                      momentumDel2::Float64 = 0.0)
+                      momentumDel2::Float64 = 0.0,
+                      momentumDel4::Float64 = 0.0, del4DivFactor::Float64 = 1.0)
 
-    ds = NCDataset(meshPath, "r", format=:netcdf4)
+    ds = open_model_dataset(meshPath)
 
     PrimaryMesh = read_primary_mesh(ds)
     DualMesh    = read_dual_mesh(ds)
-    edges       = read_edge_info(ds; momentumDel2 = momentumDel2)
+    edges       = read_edge_info(ds; momentumDel2 = momentumDel2,
+                                 momentumDel4 = momentumDel4, del4DivFactor = del4DivFactor)
     
     # set the edge sign on cells (primary mesh)
     sign_index_field!(PrimaryMesh, edges)
@@ -421,7 +429,8 @@ function Adapt.adapt_structure(to, edges::Edges)
                  dcEdge = Adapt.adapt(to, edges.dcEdge),
                  angleEdge = Adapt.adapt(to, edges.angleEdge),
                  boundaryEdge = Adapt.adapt(to, edges.boundaryEdge),
-                 momentumDel2 = Adapt.adapt(to, edges.momentumDel2))
+                 momentumDel2 = Adapt.adapt(to, edges.momentumDel2),
+                 momentumDel4 = Adapt.adapt(to, edges.momentumDel4))
 end
 
 function Adapt.adapt_structure(to, cells::PrimaryCells)

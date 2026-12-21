@@ -116,8 +116,22 @@ function ocn_setup_mesh(Config::GlobalConfig; backend=KA.CPU())
         end
     end
 
-    h_mesh = read_horz_mesh(mesh_fp; backend=backend, momentumDel2=momentumDel2)
-    v_mesh = VerticalMesh(mesh_fp, h_mesh; backend=backend)
+    # biharmonic (del4) viscosity and its divergence factor; 0 = inactive
+    momentumDel4, del4DivFactor = 0.0, 1.0
+    if config_has(Config.namelist, "hmix_del4")
+        d4 = config_get(Config.namelist, "hmix_del4")
+        if config_get(d4, "config_use_mom_del4", false)
+            momentumDel4  = Float64(config_get(d4, "config_mom_del4"))
+            del4DivFactor = Float64(config_get(d4, "config_mom_del4_div_factor", 1.0))
+        end
+    end
+
+    h_mesh = read_horz_mesh(mesh_fp; backend=backend, momentumDel2=momentumDel2,
+                            momentumDel4=momentumDel4, del4DivFactor=del4DivFactor)
+    # vertical coordinate: Omega reads it from its own stream (InitialVertCoord)
+    vert_fp = config_has(Config.streams, "vert_coord") ?
+        config_get(config_get(Config.streams, "vert_coord"), "filename_template") : mesh_fp
+    v_mesh = VerticalMesh(vert_fp, h_mesh; backend=backend)
 
     # wind-stress forcing gate: config_use_bulk_wind_stress in the forcing section
     # (default on for backwards compatibility with configs that omit it).
@@ -134,8 +148,17 @@ function ocn_setup_mesh(Config::GlobalConfig; backend=KA.CPU())
         forcingStream = config_get(Config.streams, "forcing")
         forcing_fp = config_get(forcingStream, "filename_template", mesh_fp)
     end
+    manufactured = omega_manufactured_params(Config, v_mesh, consts.gravity)
+    # Omega interpolates surface stress to edges with SfcStress.InterpType
+    # (default "Isotropic"); MPAS-style configs keep the two-cell mean
+    interp = :anisotropic
+    if config_has(Config.namelist, "omega")
+        sfc = get(Config.namelist.dict["omega"], "SfcStress", Dict())
+        lowercase(string(get(sfc, "InterpType", "Isotropic"))) == "isotropic" && (interp = :isotropic)
+    end
     forcing = UnstructuredOceans.MPASMesh.build_forcing(h_mesh, forcing_fp;
                                           rho=density, use_wind_stress=use_wind_stress,
+                                          manufactured=manufactured, interp=interp,
                                           backend=backend)
 
     return Mesh(h_mesh, v_mesh, constants, forcing)
@@ -156,6 +179,8 @@ function ocn_setup_clock(Config::GlobalConfig)
     
     output_reference_time = config_get(outputConfig, "reference_time")
     output_interval = config_get(outputConfig, "output_interval")
+    # "none": no periodic output (only the initial and final records are written)
+    output_interval == "none" && (output_interval = Year(1_000_000))
 
     if run_duration != "none" 
         clock = mpas_create_clock(dt, start_time; runDuration=run_duration)

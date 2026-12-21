@@ -16,13 +16,21 @@ function ocn_run(config_fp, arch::AbstractArchitecture = CPU())
     clock, simulationAlarm, outputAlarm = ocn_init_alarms(Setup)
     println("Initialized the clock.")
     timestep = KA.zeros(backend, Float64, (1,))
-    @allowscalar timestep[1] = convert(Float64, Dates.value(Second(Setup.timeManager.timeStep)))
+    @allowscalar timestep[1] = Dates.value(Millisecond(Setup.timeManager.timeStep)) / 1000
 
-    ti_str = UnstructuredOceans.config_get(UnstructuredOceans.config_get(Setup.config.namelist, "time_integration"), "config_time_integrator")
-    integrator = parse_integrator(ti_str)
+    dt_seconds = Dates.value(Millisecond(Setup.timeManager.timeStep)) / 1000
+    integrator = UnstructuredOceans.integrator_from_config(Setup.config, dt_seconds)
     println("Time integrator: $integrator")
+    if integrator <: UnstructuredOceans.SplitExplicitRK2
+        # Omega SplitExplicitRK2Stepper::initializeStateFromInput (cold start)
+        UnstructuredOceans.split_explicit_init!(Prog, Setup.mesh)
+    end
+    physics = ocn_physics(Setup.config, Setup.mesh)
+    println("Physics: ", physics)
+    simTime = KA.zeros(backend, Float64, 1)   # seconds since start, on device
     output_ds = io_initialize(Setup, Prog)
-    ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simulationAlarm, outputAlarm; output_ds=output_ds)
+    ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simulationAlarm, outputAlarm;
+                 output_ds=output_ds, physics=physics, simTime=simTime)
     io_finalize(output_ds)
 
     arch_str = arch isa GPU ? "GPU" : "CPU"

@@ -116,7 +116,7 @@ end
 
 function VerticalMesh(mesh_fp, mesh; backend=KA.CPU())
     
-    ds = NCDataset(mesh_fp, "r")
+    ds = open_model_dataset(mesh_fp)
     
     # if uppercase(ds.attrib["is_periodic"]) != "YES"
     #     @warn "Non-periodic mesh detected; solid-wall boundary conditions assumed."
@@ -125,7 +125,7 @@ function VerticalMesh(mesh_fp, mesh; backend=KA.CPU())
     nVertLevels = ds.dim["nVertLevels"]
     minLevelCell = ds["minLevelCell"][:]
     maxLevelCell = ds["maxLevelCell"][:]
-    restingThickness = ds["restingThickness"][:,:,1]
+    restingThickness = read_first_time(ds["restingThickness"], 2)
 
     # check that the vertical mesh is stacked. Partial-cell / variable-column
     # masking (variable maxLevelCell) is deferred to a later phase; until then a
