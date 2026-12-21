@@ -10,24 +10,67 @@ using UnstructuredOceans
 using Enzyme
 using Checkpointing
 import KernelAbstractions as KA
-import UnstructuredOceans: OceanModel
+import UnstructuredOceans: OceanModel, AbstractLoss, SshSquared, ocn_checkpoint_copy,
+                           loss_after_step!, loss_final!
 
-# Checkpointed forward loss. See the stub + rationale in src/forward/run_loop.jl:
-# differentiating the whole multi-timestep loop in one `autodiff` call keeps every
-# step's Enzyme tape resident in the CUDA in-kernel malloc heap and overflows it
-# past a handful of steps. The `@ad_checkpoint` macro (Checkpointing.jl) instead
-# stores a logarithmic number of state checkpoints and, on the reverse sweep,
-# differentiates a SINGLE `ocn_step!` at a time, so each Enzyme tape is freed
-# between steps. The loop body touches only `model`, so the closure Checkpointing
-# builds captures exactly that one struct (no stray scalar capture).
+# Differentiating the whole multi-timestep loop in one `autodiff` call keeps every
+# step's Enzyme tape resident (on a GPU in the CUDA in-kernel malloc heap, which
+# overflows past a handful of steps). The `@ad_checkpoint` macro (Checkpointing.jl)
+# instead stores a logarithmic number of state checkpoints and, on the reverse
+# sweep, differentiates a SINGLE step at a time, so each Enzyme tape is freed
+# between steps.
 #
-# The loss is sumGPU[1] = Σ ssh[end]², accumulated by UnstructuredOceans.sum_array after the loop.
-# We do NOT differentiate a GPU `sum` reduction (Enzyme has no rule for CUDA's
-# mapreduce and errors on it); instead the loss is written by a KA kernel — which
-# Enzyme differentiates like every other kernel in `ocn_timestep` — and the reverse
-# sweep is seeded by setting the kernel's output shadow `d_sumGPU = 1` (see the
-# driver). `ocn_loss` therefore returns `nothing`; the cotangent enters through
-# `sumGPU` and Checkpointing carries it back to the initial state in `d_model.Prog`.
+# What Checkpointing.jl 0.12 stores: its Enzyme rule for `checkpoint_for` keeps
+# `deepcopy(body)` of the loop-body closure before the loop, and Revolve stores
+# `deepcopy(body)` at every checkpoint and restores with another deepcopy. The
+# closure captures one `_Ckpt` (the model, the loss and the loss accumulator), so
+# by default every checkpoint would be a deep copy of the whole model: mesh, Diag,
+# Tend, parameters and scratch arrays included. That is correct but costs a full
+# model per checkpoint. `_Ckpt{:state}` overrides `deepcopy` to copy only the
+# state a step needs (`ocn_checkpoint_copy`: Prog, simTime and the carry-over
+# arrays of the multilayer state) and to share the rest; `_Ckpt{:full}` keeps the
+# deep copy. The shadow closure is never copied: all steps accumulate into the
+# same shadow model.
+mutable struct _Ckpt{S, M, L, A}
+    model::M
+    loss::L
+    acc::A      # 1-element loss accumulator (its shadow is the seed dJ/dJ = 1)
+end
+_Ckpt{S}(model, loss, acc) where {S} =
+    _Ckpt{S, typeof(model), typeof(loss), typeof(acc)}(model, loss, acc)
+
+function Base.deepcopy_internal(x::_Ckpt{:state}, d::IdDict)
+    haskey(d, x) && return d[x]
+    # the loss parameters (weights, reference, mask) are never written; the
+    # accumulator is copied so that steps recomputed by Revolve do not add to the
+    # live loss value
+    y = _Ckpt{:state}(ocn_checkpoint_copy(x.model), x.loss, copy(x.acc))
+    d[x] = y
+    return y
+end
+
+_ckpt_step!(ck::_Ckpt) = (UnstructuredOceans.ocn_step!(ck.model);
+                          loss_after_step!(ck.acc, ck.loss, ck.model); nothing)
+
+function _ckpt_loss(ck::_Ckpt, scheme::Checkpointing.Scheme, nsteps::Int)
+    @ad_checkpoint scheme for i = 1:nsteps
+        _ckpt_step!(ck)
+    end
+    loss_final!(ck.acc, ck.loss, ck.model)
+    return nothing
+end
+
+# the same loss without checkpointing (one tape for all steps): the reference the
+# checkpointed gradient is compared with bitwise in the tests
+function _plain_loss(ck::_Ckpt, nsteps::Int)
+    for i = 1:nsteps
+        _ckpt_step!(ck)
+    end
+    loss_final!(ck.acc, ck.loss, ck.model)
+    return nothing
+end
+
+# Historical entry point: J = Σ ssh[end]² into sumGPU[1] (seed d_sumGPU = 1).
 function UnstructuredOceans.ocn_loss(model::OceanModel, sumGPU, scheme::Checkpointing.Scheme, nsteps::Int)
     @ad_checkpoint scheme for i = 1:nsteps
         UnstructuredOceans.ocn_step!(model)
@@ -39,13 +82,6 @@ function UnstructuredOceans.ocn_loss(model::OceanModel, sumGPU, scheme::Checkpoi
     return nothing
 end
 
-# Run the checkpointed adjoint: advance `model` `nsteps` steps and accumulate the
-# gradient of Σ ssh[end]² w.r.t. the initial state into `d_model`. `d_model` must
-# be a zeroed shadow of `model` (its `Mesh` may alias the primal, as mesh geometry
-# is inactive). `nsnaps` is the number of Revolve checkpoints to retain. Returns
-# the scalar loss. The reverse sweep is seeded analytically by `d_sumGPU = 1`: the
-# adjoint of sumGPU[1] = Σ ssh² is d_ssh = 2*ssh, applied by the kernel's reverse.
-#
 # The Laplacian viscosity defaults to `Mesh.HorzMesh.Edges.momentumDel2`. Mesh
 # types are inactive (UnstructuredOceansEnzymeExt), so the mesh's shadow is the
 # mesh itself and the viscosity adjoint would be accumulated INTO the primal
@@ -65,20 +101,46 @@ function _with_viscosity_shadow(model::OceanModel{TS}, d_model::OceanModel) wher
     return mk(model, ν0), mk(d_model, zero(ν0))
 end
 
+# A shadow that shares arrays with its primal would accumulate adjoints into the
+# primal state (and, for the multilayer scratch, read them back as primal values).
+function _check_shadow(model::OceanModel, d_model::OceanModel)
+    for f in (:Prog, :Diag, :Tend)
+        getfield(model, f) === getfield(d_model, f) &&
+            throw(ArgumentError("d_model.$f aliases model.$f; build the shadow with ocn_init_shadows(model)"))
+    end
+    if haskey(model.physics, :layered)
+        (haskey(d_model.physics, :layered) && d_model.physics.layered.a !== model.physics.layered.a) ||
+            throw(ArgumentError("d_model.physics.layered must be a separate zero shadow of " *
+                                "model.physics.layered; build the shadow with ocn_init_shadows(model)"))
+    end
+    return nothing
+end
+
 function UnstructuredOceans.ocn_run_loop_checkpointed!(model::OceanModel, d_model::OceanModel,
-                                         nsteps::Int; mode = Enzyme.Reverse, nsnaps::Int = 4, verbose::Int = 0)
-    backend  = KA.get_backend(model.Prog.ssh[end])
+                                                       nsteps::Int; loss::AbstractLoss = SshSquared(),
+                                                       d_loss = nothing, mode = Enzyme.Reverse,
+                                                       nsnaps::Int = 4, verbose::Int = 0,
+                                                       snapshot::Symbol = :state,
+                                                       checkpointing::Bool = true)
+    snapshot in (:state, :full) || throw(ArgumentError("snapshot must be :state or :full"))
+    _check_shadow(model, d_model)
+    backend = KA.get_backend(model.Prog.ssh[end])
     UnstructuredOceans.ensure_ad_device_heap!(backend)   # GPU tape heap; no-op on CPU
-    sumGPU   = KA.zeros(backend, Float64, 1)
-    d_sumGPU = KA.ones(backend, Float64, 1)   # seed d(loss)/d(loss) = 1
-    scheme   = Revolve(nsnaps; verbose = verbose)
-    m, dm    = _with_viscosity_shadow(model, d_model)
-    autodiff(mode, UnstructuredOceans.ocn_loss, Const,
-             Duplicated(m, dm),
-             Duplicated(sumGPU, d_sumGPU),
-             Const(scheme),
-             Const(nsteps))
-    return Array(sumGPU)[1]
+    acc     = KA.zeros(backend, Float64, 1)
+    d_acc   = KA.ones(backend, Float64, 1)    # seed dJ/dJ = 1
+    m, dm   = _with_viscosity_shadow(model, d_model)
+    dl      = d_loss === nothing ? Enzyme.make_zero(loss) : d_loss
+    (d_loss === nothing || d_loss !== loss) ||
+        throw(ArgumentError("d_loss must not alias loss"))
+    ck  = _Ckpt{snapshot}(m, loss, acc)
+    dck = _Ckpt{snapshot}(dm, dl, d_acc)
+    if checkpointing
+        scheme = Revolve(nsnaps; verbose = verbose)
+        autodiff(mode, _ckpt_loss, Const, Duplicated(ck, dck), Const(scheme), Const(nsteps))
+    else
+        autodiff(mode, _plain_loss, Const, Duplicated(ck, dck), Const(nsteps))
+    end
+    return Array(acc)[1]
 end
 
 end # module UnstructuredOceansCheckpointingExt

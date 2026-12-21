@@ -288,12 +288,34 @@ sensitivity of `J` to the initial state. See the
 function ocn_loss end
 
 """
-    ocn_run_loop_checkpointed!(model::OceanModel, nsteps, scheme)
+    ocn_run_loop_checkpointed!(model::OceanModel, d_model::OceanModel, nsteps;
+                               loss=SshSquared(), d_loss=nothing, nsnaps=4,
+                               snapshot=:state, checkpointing=true,
+                               mode=Enzyme.Reverse, verbose=0) -> J
 
-Advance an [`OceanModel`](@ref) `nsteps` steps under a Checkpointing.jl `scheme`
-(Revolve), differentiating a single [`ocn_step!`](@ref) at a time so each Enzyme
-tape is freed before the next — bounding device-heap use during the reverse
-sweep.
+Advance `model` `nsteps` steps and accumulate the gradient of the scalar `loss`
+([`AbstractLoss`](@ref): [`SshSquared`](@ref), [`WeightedSum`](@ref),
+[`Misfit`](@ref), [`RegionTracerContent`](@ref), [`TimeIntegrated`](@ref))
+into the shadow `d_model`; returns the value of the loss.
+
+The loop runs under Checkpointing.jl's Revolve with `nsnaps` checkpoints,
+differentiating a single [`ocn_step!`](@ref) at a time so each Enzyme tape is
+freed before the next, which bounds device-heap use during the reverse sweep.
+`snapshot = :state` (default) stores in each checkpoint only the state a step
+needs ([`ocn_checkpoint_copy`](@ref): Prog, simTime and the multilayer
+carry-over arrays); `:full` stores a deep copy of the whole model.
+`checkpointing = false` differentiates the loop in one tape (no Revolve; for
+small cases and tests: the gradients are bitwise those of the checkpointed run).
+After the call the scratch arrays, `Diag` and `Tend` of `model` hold values
+of a recomputed step; `model.Prog` holds the final state.
+
+Controls: `d_model` must be a zeroed shadow from [`ocn_init_shadows`](@ref)`(model)`.
+On return `d_model.Prog` holds the gradient w.r.t. the initial state,
+`d_model.physics.layered` the gradient w.r.t. the multilayer carry-over state
+and parameters (see [`layered_params`](@ref)), `d_model.viscDel2` the gradient
+w.r.t. the viscosity if `model.viscDel2` is given. `d_loss` (default: a
+discarded zero shadow) receives the gradient w.r.t. the loss's own arrays
+(e.g. the reference of a [`Misfit`](@ref)).
 
 The viscosity is always differentiated through a separate array, never through
 the (inactive) mesh's `momentumDel2`, so the model's viscosity is unchanged by the

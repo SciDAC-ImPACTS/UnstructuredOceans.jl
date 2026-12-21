@@ -84,6 +84,9 @@ end
             include_isolated("enzyme/test_Enzyme_omega_column.jl")
             include_isolated("enzyme/test_Enzyme_omega_m5.jl")
             include_isolated("enzyme/test_Enzyme_omega_realistic.jl")
+            # checkpointed adjoints of whole runs: scramble test of the checkpointed
+            # state, checkpointed vs plain reverse, Taylor and dot tests (Phase 0)
+            include_isolated("enzyme/test_Enzyme_checkpointed.jl")
         end
     end
 end

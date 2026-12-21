@@ -85,6 +85,33 @@ the mesh's `momentumDel2` is never modified by a reverse sweep. To also get
 arrays, `OceanModel(…; viscDel2 = [ν₂])` and `OceanModel(…; viscDel2 = [0.0])`
 (device arrays on a GPU); the shadow's array holds the derivative on return.
 
+### Losses, controls and the multilayer model
+
+`ocn_run_loop_checkpointed!(model, d_model, nsteps; loss, nsnaps)` takes any
+[`AbstractLoss`](@ref): [`SshSquared`](@ref) (the default, the paper's loss),
+[`WeightedSum`](@ref), [`Misfit`](@ref) (against a reference state),
+[`RegionTracerContent`](@ref) (thickness-weighted tracer content of a region)
+and [`TimeIntegrated`](@ref) (a loss summed over every step inside the
+checkpointed loop). It returns the loss value. Build `d_model` with
+[`ocn_init_shadows`](@ref)`(model)`: it gives the state, the Omega multilayer
+carry-over state and every parameter a separate zero shadow, with the mesh
+aliased. On return `d_model.Prog` holds the gradient with respect to the
+initial state, [`layered_params`](@ref)`(d_model.physics.layered)` the gradients
+with respect to the multilayer parameters (vertical-mixing and KPP parameters,
+drag, surface stress and fluxes, mesh scaling, ...), and `d_model.viscDel2` the
+gradient with respect to the viscosity.
+
+Each Revolve checkpoint holds only [`ocn_checkpoint_copy`](@ref)`(model)`:
+`Prog`, `simTime` and the multilayer carry-over state
+([`layered_carry_paths`](@ref)); `snapshot = :full` stores a deep copy of the
+whole model instead. The checkpointed gradient is bitwise that of plain reverse
+mode (`checkpointing = false`), see `test/enzyme/test_Enzyme_checkpointed.jl`.
+
+Forward mode works on any model: seed `d_model = ocn_init_shadows(model)` (for
+example one entry of a parameter) and call `ocn_run_loop_fwd!(model, d_model,
+nsteps)`; `d_model.Prog` then holds the tangent of the final state.
+`test/enzyme/ADCheck.jl` has the Taylor, dot and backend-comparison checks.
+
 The resulting adjoint fields are spatially coherent and free of boundary
 artefacts:
 
