@@ -725,6 +725,7 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
                      nthreads=NTHREADS)
     backend = KA.get_backend(K.diff)
     N, nC = size(K.rho)
+    mesh = MeshArrays(mesh)
     nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge = mesh
     VN = Val(N); VME = Val(size(edgesOnCell, 1))
     # potential density: specific volume displaced to the surface pressure
@@ -834,7 +835,7 @@ function compute_vert_mix_kpp!(VertDiff, VertVisc, Ri, RiSmoothed, work, U, Vt, 
                                match_both::Bool=false, nthreads=NTHREADS)
     backend = KA.get_backend(VertDiff)
     N, nCells = size(GeomZMid)
-    nEdgesOnCell, edgesOnCell, cellsOnCell, dcEdge, dvEdge = mesh_arrays
+    nEdgesOnCell, edgesOnCell, cellsOnCell, dcEdge, dvEdge = MeshArrays(mesh_arrays)
     if shear
         compute_grad_richardson!(Ri, U, Vt, BVF, GeomZMid, nEdgesOnCell, edgesOnCell,
                                  cellsOnCell, dcEdge, dvEdge, maxLayerEdgeTop, minLayerCell,

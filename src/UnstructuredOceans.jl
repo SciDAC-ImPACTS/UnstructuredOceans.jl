@@ -47,6 +47,26 @@ module UnstructuredOceans
 
 
     include("ocn/Operators.jl")
+    # Identity that Enzyme treats as inactive (UnstructuredOceansEnzymeExt): a stop-gradient
+    # for a mesh value inside a kernel that receives it through an active argument (see
+    # MeshArrays below for the column physics). @noinline so that the rule applies on
+    # GPUs; the call changes the GPU's FMA contraction around it.
+    @noinline mesh_nodiff(x) = x
+    # Mesh arrays handed on as a group (the column physics: VertMix, KPP). In a plain
+    # tuple the arrays lose the inactivity of the mesh types, Enzyme shadows them with
+    # the primal arrays, and the reverse pass adds adjoints INTO the mesh (dcEdge and
+    # dvEdge through the 0.25 dcEdge dvEdge weights of VertMix and KPP). `MeshArrays` is
+    # an inactive type (UnstructuredOceansEnzymeExt): what is read from it is constant,
+    # and the kernels' arithmetic is unchanged (destructuring as for the tuple).
+    import Adapt
+    struct MeshArrays{T <: Tuple}
+        t::T
+    end
+    MeshArrays(m::MeshArrays) = m
+    Adapt.adapt_structure(to, m::MeshArrays) = MeshArrays(Adapt.adapt(to, m.t))
+    @inline Base.indexed_iterate(m::MeshArrays, i::Int, state=1) = (getfield(m.t, i), i + 1)
+    @inline Base.getindex(m::MeshArrays, i::Int) = getfield(m.t, i)
+    Base.length(m::MeshArrays) = length(m.t)
     # CPU twin loader: the restructured (GPU) files below run their pre-restructuring
     # versions (src/cpu_base/) on the CPU, see base/cpu_twin.jl
     include("base/cpu_twin.jl")

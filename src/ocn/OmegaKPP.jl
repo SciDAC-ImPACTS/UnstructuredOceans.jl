@@ -51,6 +51,7 @@ import ..static_reduce, ..static_foreach, ..maybe_static_reduce, ..column_wg, ..
 using ..OmegaVertMix: shear_coeff, compute_grad_richardson!, smooth_121!
 # Kokkos::pow is the C library pow in Omega's CPU build (CUDA's on GPUs)
 using ..CLibm: libm_pow
+import ..MeshArrays
 using ..OmegaEos: eos_alpha, eos_beta, eos_code, eos_coeffs, compute_specvol!
 using ..OmegaSfcForcing: sfc_heat_flux_without_mass_enthalpy,
                          sfc_shortwave_transmission_below_depth
@@ -799,6 +800,7 @@ function kpp_update!(K, eos, Ct, Sa, u, vt, F, stressZ, stressM, pMid, sfcP, sv,
     backend = KA.get_backend(K.diff)
     VU = Val(KA.isgpu(backend))   # unroll the OSBL loops on GPUs only (CPU adjoint compile time)
     N, nC = size(K.rho)
+    mesh = MeshArrays(mesh)
     nEdgesOnCell, edgesOnCell, cellsOnCell, areaCell, dcEdge, dvEdge = mesh
     VN = Val(N); VME = Val(size(edgesOnCell, 1))
     # potential density: specific volume displaced to the surface pressure
@@ -917,7 +919,7 @@ function compute_vert_mix_kpp!(VertDiff, VertVisc, Ri, RiSmoothed, work, U, Vt, 
                                match_both::Bool=false, nthreads=NTHREADS)
     backend = KA.get_backend(VertDiff)
     N, nCells = size(GeomZMid)
-    nEdgesOnCell, edgesOnCell, cellsOnCell, dcEdge, dvEdge = mesh_arrays
+    nEdgesOnCell, edgesOnCell, cellsOnCell, dcEdge, dvEdge = MeshArrays(mesh_arrays)
     if shear
         compute_grad_richardson!(Ri, U, Vt, BVF, GeomZMid, nEdgesOnCell, edgesOnCell,
                                  cellsOnCell, dcEdge, dvEdge, maxLayerEdgeTop, minLayerCell,

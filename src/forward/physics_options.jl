@@ -169,6 +169,11 @@ function ocn_physics(Config::GlobalConfig, Mesh)
     thickflux || (physics = merge(physics, (thicknessFlux=Val(false),)))
     tracerHorzAdv === nothing ||
         (physics = merge(physics, (tracerHorzAdv=tracerHorzAdv, tracerVertAdv=tracerVertAdv)))
+    # Advection.FCTDerivative (derivative rule of the FCT limiters; values unchanged): passed
+    # only when not Stock
+    fctDeriv = TracerTendency.fct_deriv_option(A)
+    (fctDeriv === nothing || tracerHorzAdv === nothing) ||
+        (physics = merge(physics, (fctDeriv=Val(fctDeriv),)))
     prescribe === PrescribeNone || (physics = merge(physics, (prescribeVelocity=prescribe,)))
     return physics
 end

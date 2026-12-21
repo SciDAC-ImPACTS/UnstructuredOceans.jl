@@ -254,6 +254,7 @@ function ocn_timestep(dt,
                       thicknessFlux::Val=Val(true),
                       tracerHorzAdv=nothing,
                       tracerVertAdv=UnstructuredOceans.TracerTendency.NoVertTracerAdv,
+                      fctDeriv::Val=Val(nothing),
                       prescribeVelocity=PrescribeNone,
                       viscDel2=nothing,
                       controls=nothing,
@@ -344,7 +345,7 @@ function ocn_timestep(dt,
         if withTracers
             compute_tracer_tendency!(Tend, Prog, Diag, Mesh, dt; horizontal=tracerHorzAdv,
                                      vertical=tracerVertAdv, projDt=Val(proj[RK_step]),
-                                     nthreads=nthreads)
+                                     fctDeriv=fctDeriv, nthreads=nthreads)
         end
 
         @unpack tendNormalVelocity, tendLayerThickness = Tend

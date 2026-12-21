@@ -19,6 +19,10 @@ Enzyme.EnzymeRules.inactive_type(::Type{<:KA.Kernel}) = true
 
 # Stop-gradient of the FCT limiter's tie rules (TracerTendency.fct_redirect, fct_factor)
 Enzyme.EnzymeRules.inactive(::typeof(UnstructuredOceans.TracerTendency.fct_nodiff), args...) = true
+# Stop-gradient of mesh-geometry weights in the column physics (see UnstructuredOceans.mesh_nodiff)
+Enzyme.EnzymeRules.inactive(::typeof(UnstructuredOceans.mesh_nodiff), args...) = true
+# Groups of mesh arrays handed to the column physics (see UnstructuredOceans.MeshArrays)
+Enzyme.EnzymeRules.inactive_type(::Type{<:UnstructuredOceans.MeshArrays}) = true
 
 # Mesh geometry is never differentiable. These inactive_type declarations cover
 # the full type hierarchy so Enzyme's static analysis never treats mesh-derived

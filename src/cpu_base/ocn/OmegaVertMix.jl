@@ -305,7 +305,7 @@ function compute_vert_mix!(VertDiff, VertVisc, Ri, RiSmoothed, work, U, Vt, BVF,
                            nthreads=NTHREADS)
     backend = KA.get_backend(VertDiff)
     N, nCells = size(GeomZMid)
-    nEdgesOnCell, edgesOnCell, cellsOnCell, dcEdge, dvEdge = mesh_arrays
+    nEdgesOnCell, edgesOnCell, cellsOnCell, dcEdge, dvEdge = MeshArrays(mesh_arrays)
     if shear
         compute_grad_richardson!(Ri, U, Vt, BVF, GeomZMid, nEdgesOnCell, edgesOnCell,
                                  cellsOnCell, dcEdge, dvEdge, maxLayerEdgeTop, minLayerCell,

@@ -73,7 +73,7 @@ end
 @kernel function olv_vert_fct_tend!(tend, flxIn, flxOut, work, tr, hProv,
                                     w, flx, lo, dt,
                                     minLC, maxLC, ::Val{NT},
-                                    ::Val{NV}) where {NT, NV}
+                                    ::Val{NV}, ::Val{FD}=Val(nothing)) where {NT, NV, FD}
     c = @index(Global, Linear)
     @inbounds begin
         dtv = dt[1]
@@ -93,18 +93,43 @@ end
                         tmax = max(tmax, tr[l, k + 1, c])
                         tmin = min(tmin, tr[l, k + 1, c])
                     end
+                    if FD !== nothing
+                        # bound ties (absent neighbours: NaN, never tied)
+                        tu = k > kmin ? tr[l, k - 1, c] : NaN
+                        tb = k < kmax ? tr[l, k + 1, c] : NaN
+                        tmax = TracerTendency.fct_bound(tmax, (t, tu, tb), Val(FD))
+                        tmin = TracerTendency.fct_bound(tmin, (t, tu, tb), Val(FD))
+                    end
                     wt = lo[l, k + 1, c] - lo[l, k, c]
-                    fin = max(0.0, flx[l, k + 1, c]) - min(0.0, flx[l, k, c])
-                    fout = min(0.0, flx[l, k + 1, c]) - max(0.0, flx[l, k, c])
+                    if FD === nothing   # stock: the former source, verbatim (GPU bitwise)
+                        fin = max(0.0, flx[l, k + 1, c]) - min(0.0, flx[l, k, c])
+                        fout = min(0.0, flx[l, k + 1, c]) - max(0.0, flx[l, k, c])
+                    else
+                        fin = TracerTendency.fct_pos(flx[l, k + 1, c], lo[l, k + 1, c], Val(FD)) -
+                              TracerTendency.fct_neg(flx[l, k, c], lo[l, k, c], Val(FD))
+                        fout = TracerTendency.fct_neg(flx[l, k + 1, c], lo[l, k + 1, c], Val(FD)) -
+                               TracerTendency.fct_pos(flx[l, k, c], lo[l, k, c], Val(FD))
+                    end
                     th = t * hProv[k, c]
                     tMinNew = (th + dtv * (wt + fout)) * invNew
                     tMaxNew = (th + dtv * (wt + fin)) * invNew
                     tUp = (th + dtv * wt) * invNew
-                    sIn = (tmax - tUp) / (tMaxNew - tUp + TracerTendency.FCT_EPS)
-                    sOut = (tUp - tmin) / (tUp - tMinNew + TracerTendency.FCT_EPS)
-                    work[l, k, c] = wt
-                    flxIn[l, k, c] = min(1.0, max(0.0, sIn))
-                    flxOut[l, k, c] = min(1.0, max(0.0, sOut))
+                    if FD === nothing
+                        sIn = (tmax - tUp) / (tMaxNew - tUp + TracerTendency.FCT_EPS)
+                        sOut = (tUp - tmin) / (tUp - tMinNew + TracerTendency.FCT_EPS)
+                        work[l, k, c] = wt
+                        flxIn[l, k, c] = min(1.0, max(0.0, sIn))
+                        flxOut[l, k, c] = min(1.0, max(0.0, sOut))
+                    else
+                        nIn = tmax - tUp; dIn = tMaxNew - tUp + TracerTendency.FCT_EPS
+                        nOut = tUp - tmin; dOut = tUp - tMinNew + TracerTendency.FCT_EPS
+                        sIn = nIn / dIn
+                        sOut = nOut / dOut
+                        sc = max(abs(tmax), abs(tmin))
+                        work[l, k, c] = wt
+                        flxIn[l, k, c] = TracerTendency.fct_limit(sIn, nIn, dIn, sc, Val(FD))
+                        flxOut[l, k, c] = TracerTendency.fct_limit(sOut, nOut, dOut, sc, Val(FD))
+                    end
                 end
             end
         end
@@ -114,14 +139,26 @@ end
                 rTop = 0.0
                 if k > kmin
                     f = flx[l, k, c]
-                    rTop = max(0.0, f) * min(flxOut[l, k, c], flxIn[l, k - 1, c]) +
-                           min(0.0, f) * min(flxOut[l, k - 1, c], flxIn[l, k, c])
+                    if FD === nothing
+                        rTop = max(0.0, f) * min(flxOut[l, k, c], flxIn[l, k - 1, c]) +
+                               min(0.0, f) * min(flxOut[l, k - 1, c], flxIn[l, k, c])
+                    else
+                        rTop = TracerTendency.fct_rescaled(f, flxOut[l, k, c], flxIn[l, k - 1, c],
+                                                           flxOut[l, k - 1, c], flxIn[l, k, c],
+                                                           lo[l, k, c], Val(FD))
+                    end
                 end
                 rBot = 0.0
                 if k < kmax
                     f = flx[l, k + 1, c]
-                    rBot = max(0.0, f) * min(flxOut[l, k + 1, c], flxIn[l, k, c]) +
-                           min(0.0, f) * min(flxOut[l, k, c], flxIn[l, k + 1, c])
+                    if FD === nothing
+                        rBot = max(0.0, f) * min(flxOut[l, k + 1, c], flxIn[l, k, c]) +
+                               min(0.0, f) * min(flxOut[l, k, c], flxIn[l, k + 1, c])
+                    else
+                        rBot = TracerTendency.fct_rescaled(f, flxOut[l, k + 1, c], flxIn[l, k, c],
+                                                           flxOut[l, k, c], flxIn[l, k + 1, c],
+                                                           lo[l, k + 1, c], Val(FD))
+                    end
                 end
                 # Omega: WorkTend(K) += RescaledFlux(K+1) - RescaledFlux(K)
                 tend[l, k, c] += work[l, k, c] + (rBot - rTop)

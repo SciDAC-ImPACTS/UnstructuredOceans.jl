@@ -55,6 +55,7 @@ using ..TriDiagSolvers: thomas_diffusion_column!
 import ..static_reduce, ..static_foreach, ..column_wg, ..maybe_static_foreach, ..unroll_on
 # Kokkos::pow is the C library pow in Omega's CPU build (CUDA's on GPUs)
 using ..CLibm: libm_pow
+import ..MeshArrays
 
 export default_vmix_params, VertMixWorkspace, compute_tangential_velocity!,
        compute_grad_richardson!, smooth_121!, compute_vert_mix!,
@@ -319,7 +320,7 @@ function compute_vert_mix!(VertDiff, VertVisc, Ri, RiSmoothed, work, U, Vt, BVF,
                            nthreads=NTHREADS)
     backend = KA.get_backend(VertDiff)
     N, nCells = size(GeomZMid)
-    nEdgesOnCell, edgesOnCell, cellsOnCell, dcEdge, dvEdge = mesh_arrays
+    nEdgesOnCell, edgesOnCell, cellsOnCell, dcEdge, dvEdge = MeshArrays(mesh_arrays)
     if shear
         compute_grad_richardson!(Ri, U, Vt, BVF, GeomZMid, nEdgesOnCell, edgesOnCell,
                                  cellsOnCell, dcEdge, dvEdge, maxLayerEdgeTop, minLayerCell,
