@@ -26,6 +26,8 @@ module OmegaVertCoord
 using KernelAbstractions
 const KA = KernelAbstractions
 using ..OmegaConstants
+import ..static_reduce, ..static_foreach, ..column_wg, ..maybe_static_reduce,
+       ..maybe_static_foreach, ..unroll_on
 
 export compute_pressure!, compute_geom_z!, compute_total_pseudo_thickness!,
        compute_geopotential!, compute_target_thickness!, edge_layer_ranges
@@ -41,16 +43,22 @@ const NTHREADS = 64
         kmax = maxLayerCell[iCell]
         ps = SurfacePressure[iCell]
         PressureInterface[kmin, iCell] = ps
-        accum = zero(eltype(PressureMid))
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                inc = Gravity * RhoSw * PseudoThickness[k, iCell]
-                accum += inc
-                PressureInterface[k+1, iCell] = ps + accum
-                PressureMid[k, iCell] = ps + accum - 0.5 * inc
-            end
-        end
+        # (level loop unrolled at compile time: no loop cache in reverse mode)
+        maybe_static_reduce(pressure_step, zero(eltype(PressureMid)), Val(N),
+                            unroll_on(PressureMid), iCell, kmin, kmax, ps,
+                            PressureInterface, PressureMid, PseudoThickness)
     end
+end
+
+@inline function pressure_step(k, accum, iCell, kmin, kmax, ps, PressureInterface, PressureMid,
+                               PseudoThickness)
+    @inbounds if k >= kmin && k <= kmax
+        inc = Gravity * RhoSw * PseudoThickness[k, iCell]
+        accum += inc
+        PressureInterface[k+1, iCell] = ps + accum
+        PressureMid[k, iCell] = ps + accum - 0.5 * inc
+    end
+    return accum
 end
 
 """
@@ -82,22 +90,27 @@ end
         zb = -BottomGeomDepth[iCell]
         GeomZInterface[kmax+1, iCell] = zb
         kmax + 1 != N + 1 && (GeomZInterface[N+1, iCell] = FillValueReal)
-        accum = zero(eltype(GeomZMid))
-        for kk in 1:N
-            k = N + 1 - kk            # bottom-up
-            if k >= kmin && k <= kmax
-                dz = RhoSw * SpecVol[k, iCell] * PseudoThickness[k, iCell]
-                accum += dz
-                GeomZInterface[k, iCell] = zb + accum
-                GeomZMid[k, iCell] = zb + accum - 0.5 * dz
-            else
-                # inactive: Omega's fill value (see compute_geom_z!)
-                GeomZMid[k, iCell] = FillValueReal
-                k != kmax + 1 && (GeomZInterface[k, iCell] = FillValueReal)
-            end
-        end
+        maybe_static_reduce(geom_z_step, zero(eltype(GeomZMid)), Val(N), unroll_on(GeomZMid),
+                            iCell, kmin, kmax, zb,
+                            GeomZInterface, GeomZMid, SpecVol, PseudoThickness, Val(N))
         SshCell[iCell] = GeomZInterface[kmin, iCell]
     end
+end
+
+@inline function geom_z_step(kk, accum, iCell, kmin, kmax, zb, GeomZInterface, GeomZMid, SpecVol,
+                             PseudoThickness, ::Val{N}) where {N}
+    k = N + 1 - kk            # bottom-up
+    @inbounds if k >= kmin && k <= kmax
+        dz = RhoSw * SpecVol[k, iCell] * PseudoThickness[k, iCell]
+        accum += dz
+        GeomZInterface[k, iCell] = zb + accum
+        GeomZMid[k, iCell] = zb + accum - 0.5 * dz
+    else
+        # inactive: Omega's fill value (see compute_geom_z!)
+        GeomZMid[k, iCell] = FillValueReal
+        k != kmax + 1 && (GeomZInterface[k, iCell] = FillValueReal)
+    end
+    return accum
 end
 
 """
@@ -139,13 +152,9 @@ end
     @inbounds begin
         kmin = minLayerCell[iCell]
         kmax = maxLayerCell[iCell]
-        s = zero(eltype(Total))
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                s += PseudoThickness[k, iCell]
-            end
-        end
-        Total[iCell] = s
+        Total[iCell] = maybe_static_reduce(total_thickness_term, zero(eltype(Total)), Val(N),
+                                           unroll_on(Total), iCell,
+                                           kmin, kmax, PseudoThickness)
     end
 end
 
@@ -162,16 +171,10 @@ end
 @kernel function geopotential_kernel!(GeopotMid, GeomZMid, TidalPotential,
                                       SelfAttractionLoading, minLayerCell,
                                       maxLayerCell, ::Val{N}) where {N}
-    iCell = @index(Global, Linear)
-    @inbounds begin
-        kmin = minLayerCell[iCell]
-        kmax = maxLayerCell[iCell]
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                GeopotMid[k, iCell] = Gravity * GeomZMid[k, iCell] + TidalPotential[iCell] +
-                                      SelfAttractionLoading[iCell]
-            end
-        end
+    k, iCell = @index(Global, NTuple)
+    @inbounds if k >= minLayerCell[iCell] && k <= maxLayerCell[iCell]
+        GeopotMid[k, iCell] = Gravity * GeomZMid[k, iCell] + TidalPotential[iCell] +
+                              SelfAttractionLoading[iCell]
     end
 end
 
@@ -180,9 +183,9 @@ function compute_geopotential!(GeopotMid, GeomZMid, TidalPotential, SelfAttracti
                                minLayerCell, maxLayerCell; nthreads=NTHREADS)
     backend = KA.get_backend(GeopotMid)
     N, nCells = size(GeomZMid)
-    geopotential_kernel!(backend, nthreads)(GeopotMid, GeomZMid, TidalPotential,
-                                            SelfAttractionLoading, minLayerCell, maxLayerCell,
-                                            Val(N); ndrange=nCells)
+    geopotential_kernel!(backend, column_wg(N))(GeopotMid, GeomZMid, TidalPotential,
+                                                SelfAttractionLoading, minLayerCell,
+                                                maxLayerCell, Val(N); ndrange=(N, nCells))
     return GeopotMid
 end
 
@@ -196,22 +199,14 @@ end
         kmax = maxLayerCell[iCell]
         coeff = (PressureInterface[kmax+1, iCell] - PressureInterface[kmin, iCell]) /
                 (Gravity * RhoSw)
-        sumWh = zero(eltype(Target))
-        sumRefH = zero(eltype(Target))
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                r = RefPseudoThickness[k, iCell]
-                sumWh += MovementWeights[k] * r
-                sumRefH += r
-            end
-        end
+        sumWh, sumRefH = maybe_static_reduce(target_sums_term,
+                                             (zero(eltype(Target)), zero(eltype(Target))),
+                                             Val(N), unroll_on(Target), iCell, kmin, kmax,
+                                             RefPseudoThickness, MovementWeights)
         coeff -= sumRefH
-        for k in 1:N
-            if k >= kmin && k <= kmax
-                Target[k, iCell] = RefPseudoThickness[k, iCell] *
-                                   (1.0 + coeff * MovementWeights[k] / sumWh)
-            end
-        end
+        maybe_static_foreach(target_apply!, Val(N), unroll_on(Target), iCell, kmin, kmax, coeff,
+                             sumWh, Target,
+                             RefPseudoThickness, MovementWeights)
     end
 end
 
@@ -264,6 +259,34 @@ function edge_layer_ranges(cellsOnEdge, minLayerCell, maxLayerCell, N)
         end
     end
     return minTop, minBot, maxTop, maxBot
+end
+
+
+@inline function total_thickness_term(k, s, iCell, kmin, kmax, PseudoThickness)
+    @inbounds if k >= kmin && k <= kmax
+        s += PseudoThickness[k, iCell]
+    end
+    return s
+end
+
+@inline function target_sums_term(k, acc, iCell, kmin, kmax, RefPseudoThickness, MovementWeights)
+    sumWh, sumRefH = acc
+    @inbounds begin            # select form (no branch-merged chain for Enzyme)
+        on = k >= kmin && k <= kmax
+        r = RefPseudoThickness[k, iCell]
+        sumWh1 = sumWh + MovementWeights[k] * r
+        sumRefH1 = sumRefH + r
+    end
+    return (ifelse(on, sumWh1, sumWh), ifelse(on, sumRefH1, sumRefH))
+end
+
+@inline function target_apply!(k, iCell, kmin, kmax, coeff, sumWh, Target, RefPseudoThickness,
+                               MovementWeights)
+    @inbounds if k >= kmin && k <= kmax
+        Target[k, iCell] = RefPseudoThickness[k, iCell] *
+                           (1.0 + coeff * MovementWeights[k] / sumWh)
+    end
+    return nothing
 end
 
 end # module OmegaVertCoord

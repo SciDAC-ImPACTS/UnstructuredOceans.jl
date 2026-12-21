@@ -181,9 +181,17 @@ function ocn_run_loop(sumGPU, timestep, Prog, Diag, Tend, Mesh, integrator, cloc
     return nothing
 end
 
+# Single work-item sum (the summation order is part of the loss's bitwise definition). The
+# running sum is kept in a register and stored once: no store inside the loop, so Enzyme's
+# reverse kernel needs no per-iteration cache (a device-malloc'd tape on GPUs). Same
+# additions in the same order as accumulating into sumGPU[1].
 @kernel function sum_array(sumGPU, array, arrayLength)
-    @inbounds for j = 1:arrayLength
-        sumGPU[1] = sumGPU[1] + array[j]*array[j]
+    @inbounds begin
+        s = sumGPU[1]
+        for j = 1:arrayLength
+            s = s + array[j]*array[j]
+        end
+        sumGPU[1] = s
     end
 end
 

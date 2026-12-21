@@ -321,12 +321,11 @@ function layered_eddy_velocity!(L::OmegaLayered, Mesh; nthreads=DEFAULT_NTHREADS
     return nothing
 end
 
+# one thread per (level, edge)
 @kernel function ol_add_eddy!(transVel, ev, minLEB, maxLET, ::Val{N}) where {N}
-    e = @index(Global, Linear)
-    @inbounds for k in 1:N
-        if k >= minLEB[e] && k <= maxLET[e]
-            transVel[k, e] += ev[k, e]
-        end
+    k, e = @index(Global, NTuple)
+    @inbounds if k >= minLEB[e] && k <= maxLET[e]
+        transVel[k, e] += ev[k, e]
     end
 end
 
@@ -336,9 +335,10 @@ function layered_add_eddy_velocity!(L::OmegaLayered, Mesh; nthreads=DEFAULT_NTHR
     get(o, :submeso, false) || return nothing
     a = L.a
     layered_eddy_velocity!(L, Mesh; nthreads)
-    ol_add_eddy!(KA.get_backend(a.transVel), nthreads)(a.transVel, a.eddyVel, a.minLEB, a.maxLET,
-                                                      Val(size(a.transVel, 1)),
-                                                      ndrange=size(a.transVel, 2))
+    N = size(a.transVel, 1)
+    ol_add_eddy!(KA.get_backend(a.transVel), column_wg(N))(a.transVel, a.eddyVel, a.minLEB,
+                                                           a.maxLET, Val(N),
+                                                           ndrange=size(a.transVel))
     return nothing
 end
 
@@ -378,10 +378,10 @@ function layered_column_prepare!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFAU
         h = Prog.layerThickness[end]
         # the pseudo-velocity of the flux divergence alone: target = h, so the
         # ALE term is zero
-        ol_vert_pseudo_velocity!(KA.get_backend(a.vpv), nthreads)(
-            a.vpv, Prog.normalVelocity[end], a.fluxHEdge, h, h, C.nEdgesOnCell, C.edgesOnCell,
-            C.edgeSignOnCell, E.dvEdge, C.areaCell, a.maxLET, a.minLC, a.maxLC, dt, Val(1.0),
-            VN, VME, ndrange=C.nCells)
+        ol_vert_pseudo_velocity!(KA.get_backend(a.vpv), a.vpv, Prog.normalVelocity[end],
+                                 a.fluxHEdge, h, h, C.nEdgesOnCell, C.edgesOnCell,
+                                 C.edgeSignOnCell, E.dvEdge, C.areaCell, a.maxLET, a.minLC,
+                                 a.maxLC, dt, Val(1.0), VN, VME)
     end
     layered_kpp_update!(L, Prog, Mesh; nthreads)
     return nothing

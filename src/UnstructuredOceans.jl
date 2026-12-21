@@ -47,18 +47,18 @@ module UnstructuredOceans
 
 
     include("ocn/Operators.jl")
+    # CPU twin loader: the restructured (GPU) files below run their pre-restructuring
+    # versions (src/cpu_base/) on the CPU, see base/cpu_twin.jl
+    include("base/cpu_twin.jl")
 
     # Milestone 3 (Omega port): column physics, used by the multilayer
     # split-explicit dynamics in forward/omega_layered.jl (OmegaConstants is
     # included above, before OmegaConfig)
-    include("base/TriDiagSolvers.jl")
-    include("ocn/OmegaEos.jl")
-    include("ocn/OmegaVertCoord.jl")
-    include("ocn/OmegaPGrad.jl")
-    include("ocn/OmegaVertMix.jl")
-    include("ocn/OmegaSfcForcing.jl")
-    include("ocn/OmegaKPP.jl")
-    include("ocn/OmegaSubmeso.jl")
+    for p in ("base/TriDiagSolvers.jl", "ocn/OmegaEos.jl", "ocn/OmegaVertCoord.jl",
+              "ocn/OmegaPGrad.jl", "ocn/OmegaVertMix.jl", "ocn/OmegaSfcForcing.jl",
+              "ocn/OmegaKPP.jl", "ocn/OmegaSubmeso.jl")
+        twin_include(@__MODULE__, [joinpath(@__DIR__, p)], [joinpath(@__DIR__, "cpu_base", p)])
+    end
     export OmegaConstants, TriDiagSolvers, OmegaEos, OmegaVertCoord, OmegaPGrad, OmegaVertMix,
            OmegaSfcForcing, OmegaKPP, OmegaSubmeso
     include("ocn/PrognosticVars.jl")
@@ -80,12 +80,12 @@ module UnstructuredOceans
     include("forward/init.jl")
     include("forward/physics_options.jl")
     include("forward/time_integration.jl")
-    include("forward/omega_layered.jl")
-    include("forward/omega_layered_horz.jl")
-    include("forward/omega_layered_vert.jl")
-    include("forward/omega_layered_hadv.jl")
-    include("forward/omega_layered_unsplit.jl")
-    include("forward/omega_layered_column.jl")
+    let L = ("forward/omega_layered.jl", "forward/omega_layered_horz.jl",
+             "forward/omega_layered_vert.jl", "forward/omega_layered_hadv.jl",
+             "forward/omega_layered_unsplit.jl", "forward/omega_layered_column.jl")
+        twin_include(@__MODULE__, [joinpath(@__DIR__, p) for p in L],
+                     [joinpath(@__DIR__, "cpu_base", p) for p in L])
+    end
     include("forward/run_loop.jl")
     # losses, checkpointed state and parameters for AD of whole runs
     include("forward/ad_support.jl")

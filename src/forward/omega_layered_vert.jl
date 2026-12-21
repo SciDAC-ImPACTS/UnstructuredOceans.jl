@@ -12,62 +12,166 @@
 # difference as Omega does (work + (rBot - rTop)). Interfaces outside
 # [KMin + 1, KMax] carry no flux.
 
+# olv_vert_flux! and olv_vert_std_tend! run one thread per (interface|level,
+# column) (`ndrange = (N + 1, nC)` and `(N, nC)`, workgroups `column_wg`),
+# tracer loops unrolled on GPUs (maybe_static_foreach); olv_vert_fct_tend! keeps one thread
+# per column (the GPU path uses its 2-D split olv_vert_fct_bounds! + olv_vert_fct_apply!).
+
 @kernel function olv_vert_flux!(flx, lo, tr, h, w, coef3rd,
                                 minLC, maxLC, ::Val{NT}, ::Val{NV}, ::Val{O},
                                 ::Val{FCT}) where {NT, NV, O, FCT}
-    c = @index(Global, Linear)
+    k, c = @index(Global, NTuple)
     @inbounds begin
-        c3 = coef3rd[1]
         kmin = minLC[c]; kmax = maxLC[c]
-        for l in 1:NT
-            flx[l, 1, c] = 0.0
-            lo[l, 1, c] = 0.0
-        end
-        for k in 2:NV + 1
-            if k >= kmin + 1 && k <= kmax
-                wk = w[k, c]
-                invSum = 1.0 / (h[k - 1, c] + h[k, c])
-                wK = h[k - 1, c] * invSum
-                wKm1 = h[k, c] * invSum
-                for l in 1:NT
-                    f = 0.0
-                    if O == 2 || k == kmin + 1 || k == kmax
-                        f = wk * (wK * tr[l, k, c] + wKm1 * tr[l, k - 1, c])
-                    elseif O == 3
-                        f = (wk * (7.0 * (tr[l, k, c] + tr[l, k - 1, c]) -
-                                   (tr[l, k + 1, c] + tr[l, k - 2, c])) -
-                             c3 * abs(wk) * ((tr[l, k + 1, c] - tr[l, k - 2, c]) -
-                                             3.0 * (tr[l, k, c] - tr[l, k - 1, c]))) / 12.0
-                    else
-                        f = wk * (7.0 * (tr[l, k, c] + tr[l, k - 1, c]) -
-                                  (tr[l, k + 1, c] + tr[l, k - 2, c])) / 12.0
-                    end
-                    if FCT
-                        low = min(0.0, wk) * tr[l, k - 1, c] + max(0.0, wk) * tr[l, k, c]
-                        lo[l, k, c] = low
-                        flx[l, k, c] = f - low
-                    else
-                        flx[l, k, c] = f
-                    end
-                end
-            else
-                for l in 1:NT
-                    flx[l, k, c] = 0.0
-                    lo[l, k, c] = 0.0
-                end
-            end
+        if k >= 2 && k >= kmin + 1 && k <= kmax
+            wk = w[k, c]
+            invSum = 1.0 / (h[k - 1, c] + h[k, c])
+            wK = h[k - 1, c] * invSum
+            wKm1 = h[k, c] * invSum
+            maybe_static_foreach(olv_vert_flux_tracer!, Val(NT), unroll_on(tr), k, c, flx, lo, tr,
+                                 wk, wK, wKm1,
+                                 coef3rd[1], kmin, kmax, Val(O), Val(FCT))
+        else
+            maybe_static_foreach(olv_zero_tracer!, Val(NT), unroll_on(tr), k, c, flx, lo)
         end
     end
 end
 
-@kernel function olv_vert_std_tend!(tend, flx, minLC, maxLC,
-                                    ::Val{NT}, ::Val{NV}) where {NT, NV}
-    c = @index(Global, Linear)
-    @inbounds for k in 1:NV, l in 1:NT
-        if k >= minLC[c] && k <= maxLC[c]
-            tend[l, k, c] += flx[l, k + 1, c] - flx[l, k, c]
+@inline function olv_zero_tracer!(l, k, c, flx, lo)
+    @inbounds begin
+        flx[l, k, c] = 0.0
+        lo[l, k, c] = 0.0
+    end
+    return nothing
+end
+
+@inline function olv_vert_flux_tracer!(l, k, c, flx, lo, tr, wk, wK, wKm1, c3, kmin, kmax,
+                                       ::Val{O}, ::Val{FCT}) where {O, FCT}
+    @inbounds begin
+        f = 0.0
+        if O == 2 || k == kmin + 1 || k == kmax
+            f = wk * (wK * tr[l, k, c] + wKm1 * tr[l, k - 1, c])
+        elseif O == 3
+            f = (wk * (7.0 * (tr[l, k, c] + tr[l, k - 1, c]) -
+                       (tr[l, k + 1, c] + tr[l, k - 2, c])) -
+                 c3 * abs(wk) * ((tr[l, k + 1, c] - tr[l, k - 2, c]) -
+                                 3.0 * (tr[l, k, c] - tr[l, k - 1, c]))) / 12.0
+        else
+            f = wk * (7.0 * (tr[l, k, c] + tr[l, k - 1, c]) -
+                      (tr[l, k + 1, c] + tr[l, k - 2, c])) / 12.0
+        end
+        if FCT
+            low = min(0.0, wk) * tr[l, k - 1, c] + max(0.0, wk) * tr[l, k, c]
+            lo[l, k, c] = low
+            flx[l, k, c] = f - low
+        else
+            flx[l, k, c] = f
         end
     end
+    return nothing
+end
+
+@kernel function olv_vert_std_tend!(tend, flx, minLC, maxLC,
+                                    ::Val{NT}, ::Val{NV}) where {NT, NV}
+    k, c = @index(Global, NTuple)
+    @inbounds if k >= minLC[c] && k <= maxLC[c]
+        maybe_static_foreach(olv_vert_std_tend_tracer!, Val(NT), unroll_on(flx), k, c, tend, flx)
+    end
+end
+
+@inline function olv_vert_std_tend_tracer!(l, k, c, tend, flx)
+    @inbounds tend[l, k, c] += flx[l, k + 1, c] - flx[l, k, c]
+    return nothing
+end
+
+# olv_vert_fct_bounds! + olv_vert_fct_apply!: olv_vert_fct_tend! split into its two
+# passes, one thread per (level, column) (`ndrange = (N, nC)`, `column_wg(N)`), tracer
+# loop unrolled on GPUs. Pass 1 (work, flxIn, flxOut) of a level depends only on the
+# inputs, pass 2 (tend) only on pass 1 of the level and its two neighbours, so the
+# column loops carry no dependency: each element gets exactly the operations of
+# olv_vert_fct_tend!. The launch is split instead of looped so Enzyme's reverse kernel
+# needs no device-malloc'd per-thread cache of the column loop (olv_vert_fct_tend!
+# was 98% of the bc10 GPU adjoint, perf_3d section 4). olv_vert_fct_tend! is kept (CPU
+# tests launch it directly).
+@kernel function olv_vert_fct_bounds!(flxIn, flxOut, work, tr, hProv, w, flx, lo, dt,
+                                      minLC, maxLC, ::Val{NT}, ::Val{NV}) where {NT, NV}
+    k, c = @index(Global, NTuple)
+    @inbounds begin
+        kmin = minLC[c]; kmax = maxLC[c]
+        if k >= kmin && k <= kmax
+            dtv = dt[1]
+            # explicit fma: the contraction NVPTX applies to these sums in olv_vert_fct_tend!
+            # (fma(dt, x, h) and fma(dt, x, t h) with t h rounded first); left to the compiler,
+            # the unrolled tracer loop here is contracted differently for the first tracer
+            # (fma(t, h, dt x)), which changes the limiter factors at round-off. GPU only.
+            invNew = 1.0 / fma(dtv, w[k + 1, c] - w[k, c], hProv[k, c])
+            maybe_static_foreach(olv_vert_fct_bounds_tracer!, Val(NT), unroll_on(tr), k, c,
+                                 flxIn, flxOut, work, tr, hProv, flx, lo, dtv, invNew, kmin, kmax)
+        end
+    end
+end
+
+@inline function olv_vert_fct_bounds_tracer!(l, k, c, flxIn, flxOut, work, tr, hProv, flx, lo,
+                                             dtv, invNew, kmin, kmax)
+    @inbounds begin
+        t = tr[l, k, c]
+        tmax = t
+        tmin = t
+        if k > kmin
+            tmax = max(tmax, tr[l, k - 1, c])
+            tmin = min(tmin, tr[l, k - 1, c])
+        end
+        if k < kmax
+            tmax = max(tmax, tr[l, k + 1, c])
+            tmin = min(tmin, tr[l, k + 1, c])
+        end
+        wt = lo[l, k + 1, c] - lo[l, k, c]
+        fin = max(0.0, flx[l, k + 1, c]) - min(0.0, flx[l, k, c])
+        fout = min(0.0, flx[l, k + 1, c]) - max(0.0, flx[l, k, c])
+        th = t * hProv[k, c]
+        tMinNew = fma(dtv, wt + fout, th) * invNew
+        tMaxNew = fma(dtv, wt + fin, th) * invNew
+        tUp = fma(dtv, wt, th) * invNew
+        sIn = (tmax - tUp) / (tMaxNew - tUp + TracerTendency.FCT_EPS)
+        sOut = (tUp - tmin) / (tUp - tMinNew + TracerTendency.FCT_EPS)
+        work[l, k, c] = wt
+        flxIn[l, k, c] = min(1.0, max(0.0, sIn))
+        flxOut[l, k, c] = min(1.0, max(0.0, sOut))
+    end
+    return nothing
+end
+
+@kernel function olv_vert_fct_apply!(tend, flxIn, flxOut, work, flx, minLC, maxLC,
+                                     ::Val{NT}, ::Val{NV}) where {NT, NV}
+    k, c = @index(Global, NTuple)
+    @inbounds begin
+        kmin = minLC[c]; kmax = maxLC[c]
+        if k >= kmin && k <= kmax
+            maybe_static_foreach(olv_vert_fct_apply_tracer!, Val(NT), unroll_on(tend), k, c,
+                                 tend, flxIn, flxOut, work, flx, kmin, kmax)
+        end
+    end
+end
+
+@inline function olv_vert_fct_apply_tracer!(l, k, c, tend, flxIn, flxOut, work, flx, kmin, kmax)
+    @inbounds begin
+        # rescaled fluxes through the top (k) and bottom (k+1) interfaces
+        rTop = 0.0
+        if k > kmin
+            f = flx[l, k, c]
+            rTop = max(0.0, f) * min(flxOut[l, k, c], flxIn[l, k - 1, c]) +
+                   min(0.0, f) * min(flxOut[l, k - 1, c], flxIn[l, k, c])
+        end
+        rBot = 0.0
+        if k < kmax
+            f = flx[l, k + 1, c]
+            rBot = max(0.0, f) * min(flxOut[l, k + 1, c], flxIn[l, k, c]) +
+                   min(0.0, f) * min(flxOut[l, k, c], flxIn[l, k + 1, c])
+        end
+        # Omega: WorkTend(K) += RescaledFlux(K+1) - RescaledFlux(K)
+        tend[l, k, c] += work[l, k, c] + (rBot - rTop)
+    end
+    return nothing
 end
 
 @kernel function olv_vert_fct_tend!(tend, flxIn, flxOut, work, tr, hProv,

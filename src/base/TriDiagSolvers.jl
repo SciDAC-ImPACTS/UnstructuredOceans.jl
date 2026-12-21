@@ -28,7 +28,10 @@ AD design (Enzyme reverse mode through KernelAbstractions):
 - no input is overwritten: the eliminated diagonal and right-hand side go to
   workspace arrays (`Dw`/`Hw`, `Xw`), the solution to `Y`; each element is
   written exactly once, so reverse mode needs no tape for overwritten values;
-- the `Alpha` recurrence is carried in a register.
+- the `Alpha` recurrence is carried in a register;
+- the row sweeps are unrolled at compile time (`static_reduce` / `static_foreach`
+  over `Val(N)`): a sweep left as a loop gets a device-malloc'd cache per thread
+  in Enzyme's reverse GPU kernels. Same operations in the same order.
 
 `*_column!` are `@inline` device functions so other kernels (e.g. the fused
 setup+solve kernels of `OmegaVertMix`) can call them for their own column `i`.
@@ -41,6 +44,8 @@ module TriDiagSolvers
 
 using KernelAbstractions
 const KA = KernelAbstractions
+import ..static_reduce, ..static_foreach, ..maybe_static_reduce, ..maybe_static_foreach,
+       ..unroll_on
 
 export thomas_solve!, thomas_diffusion_solve!, thomas_column!, thomas_diffusion_column!
 
@@ -55,17 +60,26 @@ Thomas algorithm for column `i` (Omega `ThomasSolver::solve`).
     @inbounds begin
         Dw[1, i] = D[1, i]
         Xw[1, i] = X[1, i]
-        for k in 2:N
-            W = DL[k, i] / Dw[k-1, i]
-            Dw[k, i] = D[k, i] - W * DU[k-1, i]
-            Xw[k, i] = X[k, i] - W * Xw[k-1, i]
-        end
+        maybe_static_foreach(_thomas_fwd!, Val(N - 1), unroll_on(Dw), Dw, Xw, DL, D, DU, X, i)
         Y[N, i] = Xw[N, i] / Dw[N, i]
-        for kk in 1:N-1
-            k = N - kk
-            Y[k, i] = (Xw[k, i] - DU[k, i] * Y[k+1, i]) / Dw[k, i]
-        end
+        maybe_static_foreach(_thomas_bwd!, Val(N - 1), unroll_on(Dw), Y, Dw, Xw, DU, i, Val(N))
     end
+    return nothing
+end
+
+@inline function _thomas_fwd!(j, Dw, Xw, DL, D, DU, X, i)
+    k = j + 1                                   # rows 2..N
+    @inbounds begin
+        W = DL[k, i] / Dw[k-1, i]
+        Dw[k, i] = D[k, i] - W * DU[k-1, i]
+        Xw[k, i] = X[k, i] - W * Xw[k-1, i]
+    end
+    return nothing
+end
+
+@inline function _thomas_bwd!(kk, Y, Dw, Xw, DU, i, ::Val{N}) where {N}
+    k = N - kk                                  # rows N-1..1
+    @inbounds Y[k, i] = (Xw[k, i] - DU[k, i] * Y[k+1, i]) / Dw[k, i]
     return nothing
 end
 
@@ -83,21 +97,30 @@ Diffusion-form Thomas algorithm for column `i` (Omega
 """
 @inline function thomas_diffusion_column!(Y, Hw, Xw, G, H, X, i, ::Val{N}) where {N}
     @inbounds begin
-        alpha = zero(eltype(Hw))
         Hw[1, i] = H[1, i] + G[1, i]
         Xw[1, i] = X[1, i]
-        for k in 2:N
-            hprev = H[k-1, i] + alpha
-            alpha = G[k-1, i] * hprev / (hprev + G[k-1, i])
-            Hw[k, i] = H[k, i] + (alpha + G[k, i])   # Omega: H += (Alpha + G)
-            Xw[k, i] = X[k, i] + G[k-1, i] / Hw[k-1, i] * Xw[k-1, i]
-        end
+        maybe_static_reduce(_thomas_diff_fwd, zero(eltype(Hw)), Val(N - 1), unroll_on(Hw), Hw, Xw,
+                            G, H, X, i)
         Y[N, i] = Xw[N, i] / Hw[N, i]
-        for kk in 1:N-1
-            k = N - kk
-            Y[k, i] = (Xw[k, i] + G[k, i] * Y[k+1, i]) / Hw[k, i]
-        end
+        maybe_static_foreach(_thomas_diff_bwd!, Val(N - 1), unroll_on(Hw), Y, Hw, Xw, G, i, Val(N))
     end
+    return nothing
+end
+
+@inline function _thomas_diff_fwd(j, alpha, Hw, Xw, G, H, X, i)
+    k = j + 1                                   # rows 2..N
+    @inbounds begin
+        hprev = H[k-1, i] + alpha
+        alpha = G[k-1, i] * hprev / (hprev + G[k-1, i])
+        Hw[k, i] = H[k, i] + (alpha + G[k, i])   # Omega: H += (Alpha + G)
+        Xw[k, i] = X[k, i] + G[k-1, i] / Hw[k-1, i] * Xw[k-1, i]
+    end
+    return alpha
+end
+
+@inline function _thomas_diff_bwd!(kk, Y, Hw, Xw, G, i, ::Val{N}) where {N}
+    k = N - kk                                  # rows N-1..1
+    @inbounds Y[k, i] = (Xw[k, i] + G[k, i] * Y[k+1, i]) / Hw[k, i]
     return nothing
 end
 

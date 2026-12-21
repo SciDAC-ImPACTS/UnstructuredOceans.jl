@@ -31,6 +31,8 @@ module OmegaSubmeso
 using KernelAbstractions
 const KA = KernelAbstractions
 using ..OmegaConstants
+import ..static_reduce, ..static_foreach, ..column_wg, ..maybe_static_reduce,
+       ..maybe_static_foreach, ..unroll_on
 
 export mixed_layer_depth!, submeso_buoyancy_gradient!, submeso_eddy_velocity!,
        submeso_time_scale
@@ -72,14 +74,9 @@ submeso_time_scale(fEdge, Tau) = [sqrt(f * f + 1.0 / (Tau * Tau)) for f in Array
     @inbounds begin
         KMin = Int(minLC[c]); KMax = Int(maxLC[c])
         SSH = zInt[KMin, c]
-        KRef = 0
-        for K in 1:N
-            if K >= KMin + 1 && K <= KMax && KRef == 0
-                if SSH - zInt[K, c] >= ReferenceDepth
-                    KRef = K
-                end
-            end
-        end
+        # (level searches unrolled at compile time: no loop in reverse mode)
+        KRef = maybe_static_reduce(ml_ref_term, 0, Val(N), unroll_on(zInt), c, KMin, KMax, SSH,
+                                   zInt)
         if KRef == 0
             mlIdx[c] = KMax
             mlDepth[c] = SSH - zMid[KMax, c]
@@ -89,14 +86,8 @@ submeso_time_scale(fEdge, Tau) = [sqrt(f * f + 1.0 / (Tau * Tau)) for f in Array
             DepthKRefM1 = SSH - zMid[KRefM1, c]
             RefSV = linear_interp(ReferenceDepth, svDisp[KRef, c], DepthKRef, svDisp[KRefM1, c],
                                   DepthKRefM1)
-            KDen = 0
-            for K in 1:N
-                if K >= KRefM1 && K <= KMax && KDen == 0
-                    if (RefSV / svDisp[K, c] - 1) >= DenThreshold * RefSV
-                        KDen = K
-                    end
-                end
-            end
+            KDen = maybe_static_reduce(ml_den_term, 0, Val(N), unroll_on(svDisp), c, KRefM1, KMax,
+                                       RefSV, svDisp)
             if KDen == 0
                 mlIdx[c] = KMax
                 mlDepth[c] = SSH - zMid[KMax, c]
@@ -114,6 +105,24 @@ submeso_time_scale(fEdge, Tau) = [sqrt(f * f + 1.0 / (Tau * Tau)) for f in Array
             end
         end
     end
+end
+
+@inline function ml_ref_term(K, KRef, c, KMin, KMax, SSH, zInt)
+    @inbounds if K >= KMin + 1 && K <= KMax && KRef == 0
+        if SSH - zInt[K, c] >= ReferenceDepth
+            KRef = K
+        end
+    end
+    return KRef
+end
+
+@inline function ml_den_term(K, KDen, c, KRefM1, KMax, RefSV, svDisp)
+    @inbounds if K >= KRefM1 && K <= KMax && KDen == 0
+        if (RefSV / svDisp[K, c] - 1) >= DenThreshold * RefSV
+            KDen = K
+        end
+    end
+    return KDen
 end
 
 """
@@ -140,35 +149,31 @@ end
 @kernel function buoy_grad_kernel!(gbI, sv, meanH, zMid, bvf,
                                    cellsOnEdge, dcEdge, minLEB,
                                    maxLET, ::Val{N}) where {N}
-    e = @index(Global, Linear)
+    K, e = @index(Global, NTuple)
     @inbounds begin
         kmin = Int(minLEB[e]); kmax = Int(maxLET[e])
-        if kmax >= kmin
+        if kmax >= kmin && K >= kmin && K <= kmax + 1
             c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
             inv = 1.0 / dcEdge[e]
-            for K in 1:N+1
-                if K >= kmin && K <= kmax + 1
-                    if K == kmin
-                        SVI = _sv_edge(sv, kmin, c0, c1)
-                        GZI = _gz_edge(zMid, kmin, c0, c1, inv)
-                        GBI = _gb_edge(sv, kmin, c0, c1, inv)
-                    elseif K == kmax + 1
-                        SVI = _sv_edge(sv, kmax, c0, c1)
-                        GZI = _gz_edge(zMid, kmax, c0, c1, inv)
-                        GBI = _gb_edge(sv, kmax, c0, c1, inv)
-                    else
-                        hm1 = meanH[K-1, e]; hk = meanH[K, e]
-                        CoeffKm1 = hm1 / (hm1 + hk)
-                        CoeffK = hk / (hm1 + hk)
-                        GZI = CoeffKm1 * _gz_edge(zMid, K - 1, c0, c1, inv) +
-                              CoeffK * _gz_edge(zMid, K, c0, c1, inv)
-                        SVI = CoeffKm1 * _sv_edge(sv, K - 1, c0, c1) + CoeffK * _sv_edge(sv, K, c0, c1)
-                        GBI = CoeffKm1 * _gb_edge(sv, K - 1, c0, c1, inv) +
-                              CoeffK * _gb_edge(sv, K, c0, c1, inv)
-                    end
-                    gbI[K, e] = GBI + GZI * RhoSw * SVI * _bvf_edge(bvf, K, c0, c1)
-                end
+            if K == kmin
+                SVI = _sv_edge(sv, kmin, c0, c1)
+                GZI = _gz_edge(zMid, kmin, c0, c1, inv)
+                GBI = _gb_edge(sv, kmin, c0, c1, inv)
+            elseif K == kmax + 1
+                SVI = _sv_edge(sv, kmax, c0, c1)
+                GZI = _gz_edge(zMid, kmax, c0, c1, inv)
+                GBI = _gb_edge(sv, kmax, c0, c1, inv)
+            else
+                hm1 = meanH[K-1, e]; hk = meanH[K, e]
+                CoeffKm1 = hm1 / (hm1 + hk)
+                CoeffK = hk / (hm1 + hk)
+                GZI = CoeffKm1 * _gz_edge(zMid, K - 1, c0, c1, inv) +
+                      CoeffK * _gz_edge(zMid, K, c0, c1, inv)
+                SVI = CoeffKm1 * _sv_edge(sv, K - 1, c0, c1) + CoeffK * _sv_edge(sv, K, c0, c1)
+                GBI = CoeffKm1 * _gb_edge(sv, K - 1, c0, c1, inv) +
+                      CoeffK * _gb_edge(sv, K, c0, c1, inv)
             end
+            gbI[K, e] = GBI + GZI * RhoSw * SVI * _bvf_edge(bvf, K, c0, c1)
         end
     end
 end
@@ -181,9 +186,9 @@ SubmesoEddies::computeBuoyGrad: `GradBuoyEdgeInterface (N+1, nEdges)`.
 function submeso_buoyancy_gradient!(gbI, sv, meanH, zMid, bvf, cellsOnEdge, dcEdge, minLEB,
                                     maxLET; nthreads=NTHREADS)
     N = size(sv, 1)
-    buoy_grad_kernel!(KA.get_backend(gbI), nthreads)(gbI, sv, meanH, zMid, bvf, cellsOnEdge,
-                                                     dcEdge, minLEB, maxLET, Val(N),
-                                                     ndrange=size(gbI, 2))
+    buoy_grad_kernel!(KA.get_backend(gbI), column_wg(N + 1))(gbI, sv, meanH, zMid, bvf,
+                                                             cellsOnEdge, dcEdge, minLEB, maxLET,
+                                                             Val(N), ndrange=(N + 1, size(gbI, 2)))
     return gbI
 end
 
@@ -208,19 +213,10 @@ end
             c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
             mlc0 = Int(minLC[c0]); mlc1 = Int(minLC[c1])
             IndexMLEdge = min(Int(mlIdx[c0]), Int(mlIdx[c1]))
-            thick = 0.0; gb = 0.0; bv = 0.0
-            for K in 1:N
-                if K >= kmin && K <= IndexMLEdge
-                    hkm1 = (K - 1) >= kmin ? meanH[K-1, e] : 0.0
-                    hk = meanH[K, e]
-                    havg = 0.5 * (hkm1 + hk)
-                    b0 = bvf[K, c0]; b1 = bvf[K, c1]
-                    BVFEdge = sqrt(0.5 * ((SubTiny < b0 ? b0 : SubTiny) + (SubTiny < b1 ? b1 : SubTiny)))
-                    thick += havg
-                    gb += havg * gbI[K, e]
-                    bv += havg * BVFEdge
-                end
-            end
+            # (level loops unrolled at compile time: no loop in reverse mode)
+            thick, gb, bv = maybe_static_reduce(eddy_ml_term, (0.0, 0.0, 0.0), Val(N),
+                                                unroll_on(meanH), e, kmin,
+                                                IndexMLEdge, c0, c1, meanH, bvf, gbI)
             gb /= thick
             bv /= thick
             MLD = min(mlDepth[c0], mlDepth[c1])
@@ -232,16 +228,39 @@ end
             m12 = Lf1 < Lf2 ? Lf2 : Lf1
             Lf = LfMin < m12 ? m12 : LfMin
             Factor = Ce * Ds / Lf * (MLD * MLD) * gb / TScale
-            for K in 1:N
-                if K >= kmin && K <= kmax
-                    DZ = 0.5 * (zInt[K, c0] - zInt[K+1, c0] + zInt[K, c1] - zInt[K+1, c1])
-                    sK = _stream(zInt, K, c0, c1, mlc0, mlc1, Factor, MLD)
-                    sK1 = _stream(zInt, K + 1, c0, c1, mlc0, mlc1, Factor, MLD)
-                    ev[K, e] = -(sK - sK1) / DZ
-                end
-            end
+            maybe_static_foreach(eddy_vel_level!, Val(N), unroll_on(ev), e, kmin, kmax, c0, c1,
+                                 mlc0, mlc1, Factor,
+                                 MLD, zInt, ev)
         end
     end
+end
+
+@inline function eddy_ml_term(K, acc, e, kmin, IndexMLEdge, c0, c1, meanH, bvf, gbI)
+    thick, gb, bv = acc
+    # branch-free (select) form: same sums, no chain of branch-merged values for
+    # Enzyme to recompute in the reverse pass
+    @inbounds begin
+        on = K >= kmin && K <= IndexMLEdge
+        hkm1 = (K - 1) >= kmin ? meanH[K-1, e] : 0.0
+        hk = meanH[K, e]
+        havg = 0.5 * (hkm1 + hk)
+        b0 = bvf[K, c0]; b1 = bvf[K, c1]
+        BVFEdge = sqrt(0.5 * ((SubTiny < b0 ? b0 : SubTiny) + (SubTiny < b1 ? b1 : SubTiny)))
+        thick1 = thick + havg
+        gb1 = gb + havg * gbI[K, e]
+        bv1 = bv + havg * BVFEdge
+    end
+    return (ifelse(on, thick1, thick), ifelse(on, gb1, gb), ifelse(on, bv1, bv))
+end
+
+@inline function eddy_vel_level!(K, e, kmin, kmax, c0, c1, mlc0, mlc1, Factor, MLD, zInt, ev)
+    @inbounds if K >= kmin && K <= kmax
+        DZ = 0.5 * (zInt[K, c0] - zInt[K+1, c0] + zInt[K, c1] - zInt[K+1, c1])
+        sK = _stream(zInt, K, c0, c1, mlc0, mlc1, Factor, MLD)
+        sK1 = _stream(zInt, K + 1, c0, c1, mlc0, mlc1, Factor, MLD)
+        ev[K, e] = -(sK - sK1) / DZ
+    end
+    return nothing
 end
 
 """
