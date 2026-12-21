@@ -48,7 +48,9 @@ Additional support was provided through NSF Cyberinfrastructure for Sustained Sc
 We gratefully acknowledge the computing resources provided and operated by the Joint Laboratory for System Evaluation (JLSE) at Argonne National Laboratory. This research used resources of the Argonne Leadership Computing Facility, which is a U.S. Department of Energy Office of Science User Facility operated under contract DE-AC02-06CH11357.
 This package was developed in part with the help of Claude Code from Anthropic.
 
-If using this code in an academic setting, please cite the following paper:
+If using this code in an academic setting, please cite the following papers. 
+
+This paper describes rewrite of the Julia code so as to use `KernelAbstractions.jl` for CPUs and GPUs (NVidia, AMD, and Intel) and to make it differentiable using `Enzyme.jl`. 
 ```
 @inproceedings{10.1109/SCW72768.2026.00235,
  author = { Seth, Arjit and Kump, Joseph and Nolan, Andrew and Schanen, Michel and Brus, Steven and Narayanan, Sri Hari Krishna and Van Roekel, Luke and Nadiga, Balasubramanya and Heimbach, Patrick and Churavy, Valentin and Moses, William },
@@ -63,5 +65,21 @@ If using this code in an academic setting, please cite the following paper:
  publisher = {IEEE Computer Society},
  address = {Los Alamitos, CA, USA},
  month =Nov
+}
+```
+
+This paper describes the original Julia code. 
+
+```
+@article{gmd-16-5539-2023,
+ author = {Bishnu, S. and Strauss, R. R. and Petersen, M. R.},
+ title = {Comparing the Performance of Julia on CPUs versus GPUs and Julia-MPI versus Fortran-MPI: a case study with  MPAS-Ocean (Version 7.1)},
+ journal = {Geoscientific Model Development},
+ volume = {16},
+ year = {2023},
+ number = {19},
+ pages = {5539--5559},
+ url = {https://gmd.copernicus.org/articles/16/5539/2023/},
+ doi = {10.5194/gmd-16-5539-2023}
 }
 ```
