@@ -24,7 +24,7 @@ using .ADCheck
 
 export build, sw_losses, sw_controls, Control, set_control!, control_grad, run_adjoint,
        taylor_control, dot_control, primal_time, shadow_leaves, bitwise_shadows,
-       region_mask, host
+       region_mask, host, tracer_control, control_value, direction
 
 host(x) = Array(x)
 
@@ -112,8 +112,10 @@ end
 
 `kind` = `:h` (initial layer thickness, every time level, with the ssh moved by
 the same column change, so the initial state stays consistent), `:u` (initial
-normal velocity, every time level) or `:param` (`key` in
-`ocn_controls(model)`: `viscDel2`, `viscDel4`, `windStress`, `manufactured`).
+normal velocity, every time level), `:tracer` (initial tracer `l`, every time
+level, `key = Symbol("tracer", l)`; see [`tracer_control`](@ref)) or `:param`
+(`key` in `ocn_controls(model)`: `viscDel2`, `viscDel4`, `windStress`,
+`manufactured`).
 """
 struct Control
     name::String
@@ -123,6 +125,11 @@ end
 const CTL_H = Control("initial h", :h, :h)
 const CTL_U = Control("initial u", :u, :u)
 
+"The initial tracer `l` (index in `Prog.tracers`) as a control, named `name`."
+tracer_control(l::Integer, name=string("initial tracer ", l)) =
+    Control(String(name), :tracer, Symbol("tracer", l))
+_trindex(c::Control) = parse(Int, String(c.key)[7:end])
+
 "The controls of `m`: initial h and u, and every exposed parameter."
 sw_controls(m) = [CTL_H, CTL_U,
                   [Control(String(k), :param, k) for k in keys(ocn_controls(m))]...]
@@ -131,6 +138,7 @@ sw_controls(m) = [CTL_H, CTL_U,
 function control_value(m, c::Control)
     c.kind === :h && return host(m.Prog.layerThickness[end])
     c.kind === :u && return host(m.Prog.normalVelocity[end])
+    c.kind === :tracer && return host(m.Prog.tracers[end])[_trindex(c), :, :]
     return host(getfield(ocn_controls(m), c.key))
 end
 
@@ -144,6 +152,11 @@ function set_control!(m, c::Control, x)
         end
     elseif c.kind === :u
         foreach(u -> copyto!(u, x), m.Prog.normalVelocity)
+    elseif c.kind === :tracer
+        l = _trindex(c)
+        for t in m.Prog.tracers
+            a = host(t); a[l, :, :] .= x; copyto!(t, a)
+        end
     else
         copyto!(getfield(ocn_controls(m), c.key), x)
     end
@@ -157,6 +170,8 @@ function control_grad(dm, c::Control)
         return g .+ reshape(sum(host.(dm.Prog.ssh)), 1, :)
     elseif c.kind === :u
         return sum(host.(dm.Prog.normalVelocity))
+    elseif c.kind === :tracer
+        return sum(host(t)[_trindex(c), :, :] for t in dm.Prog.tracers)
     end
     return host(getfield(ocn_controls(dm), c.key))
 end
@@ -179,6 +194,8 @@ function direction(rng, m, c::Control)
         return max(maximum(ssh) - minimum(ssh), 1e-4 * mean(x)) .* randn(rng, size(x))
     elseif c.kind === :u
         return max(maximum(abs, x), 0.01) .* randn(rng, size(x))
+    elseif c.kind === :tracer
+        return max(maximum(x) - minimum(x), 1e-3 * maximum(abs, x), 1e-12) .* randn(rng, size(x))
     end
     # increase each entry by 50-150 % of itself per unit ε: a viscosity stays positive
     any(!iszero, x) && return (0.5 .+ rand(rng, size(x))) .* x
@@ -220,14 +237,18 @@ ADCheck.taylor_test of the gradient in `dm` along a random direction of `c`. A
 parameter's direction is relative to its value, and a short run resolves a
 viscosity change only weakly, so parameters start at ε = 1 (J is smooth in
 them), the initial state at ε = 1e-3."""
-function taylor_control(m0, dm, c::Control, nsteps, loss, rng; label="",
+function taylor_control(m0, dm, c, nsteps, loss, rng; label="",
                         eps=c.kind === :param ?
                             (1.0, 3e-1, 1e-1, 3e-2, 1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6) :
-                            (1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6, 3e-7, 1e-7))
+                            (1e-3, 3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-6, 3e-7, 1e-7),
+                        d=direction(rng, m0, c),
+                        Jfun=(m -> ocn_loss_value(m, nsteps; loss=loss)))
+    # `d`: the direction (host array of the control's shape); `Jfun(model)`: the
+    # loss of a perturbed model, a number or `(J, switched::Bool)` (a switch log,
+    # see ADCheck.taylor_test)
     x0 = control_value(m0, c)
-    d = direction(rng, m0, c)
     gd = sum(control_grad(dm, c) .* d)
-    J(ε) = ocn_loss_value(set_control!(deepcopy(m0), c, x0 .+ ε .* d), nsteps; loss=loss)
+    J(ε) = Jfun(set_control!(deepcopy(m0), c, x0 .+ ε .* d))
     # six tiny steps measure the round-off of J (erratic: one sample can be 10x low)
     J0 = J(0.0)
     r = taylor_test(J, J0, gd; eps=eps, label="$label, d/d $(c.name)",
@@ -242,7 +263,8 @@ function taylor_control(m0, dm, c::Control, nsteps, loss, rng; label="",
     # or if at some ε they agree to within twice the round-off bound σJ / (ε |gd|)
     # and to 1e-3 (a loss that barely resolves the control: a weak pass).
     ce = c.kind === :param ? (0.3, 0.1, 0.03, 0.01, 0.003) : eps[1:min(5, length(eps))]
-    rel = [abs((J(ε) - J(-ε)) / (2ε) - gd) / abs(gd) for ε in ce]
+    Jn(ε) = first(J(ε))
+    rel = [abs((Jn(ε) - Jn(-ε)) / (2ε) - gd) / abs(gd) for ε in ce]
     @printf("  central differences (%s, d/d %s):\n", label, c.name)
     for (ε, q) in zip(ce, rel)
         @printf("    ε = %.1e  |cd - gd| / |gd| = %.2e\n", ε, q)
