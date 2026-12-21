@@ -350,7 +350,8 @@ end
 """
     layered_pv_ke_tendency!(L, tend, u, Mesh, ::Val{WithF})
 
-PotentialVortHAdvOnEdge and KEGradOnEdge added to `tend` (`WithF`: the full
+PotentialVortHAdvOnEdge and KEGradOnEdge added to `tend` (KEGradOnEdge only with
+`KETendencyEnable`, the option `ke`; `WithF`: the full
 potential vorticity, else the relative part only, as with
 `CoriolisTendMode::Separate`). Needs `layered_mom_aux!` (edge thicknesses, KE,
 vorticity) of the same state.
@@ -365,8 +366,9 @@ function layered_pv_ke_tendency!(L, tend, u, Mesh, ::Val{WithF};
     olh_pv_flux!(backend, nthreads)(tend, H.normRelVortE, H.normPlanetVortE, a.fluxHEdge, u,
                                     E.nEdgesOnEdge, E.edgesOnEdge, E.weightsOnEdge, a.minLEB,
                                     a.maxLET, VN, VMEE, Val(WithF), ndrange=E.nEdges)
-    olh_ke_grad!(backend, nthreads)(tend, a.keCell, E.cellsOnEdge, E.dcEdge, a.minLEB,
-                                    a.maxLET, VN, ndrange=E.nEdges)
+    get(o, :ke, true) &&
+        olh_ke_grad!(backend, nthreads)(tend, a.keCell, E.cellsOnEdge, E.dcEdge, a.minLEB,
+                                        a.maxLET, VN, ndrange=E.nEdges)
     return nothing
 end
 

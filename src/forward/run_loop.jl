@@ -118,6 +118,9 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
             end
             reset!(outputAlarm)
         end
+        # other Omega output streams of the multilayer runs (no-op otherwise)
+        output_ds !== nothing && io_write_extra_outputs(output_ds, Setup, Prog;
+                                                        layered=get(physics, :layered, nothing))
     end
 
     # Capture the final state if it wasn't already written at a checkpoint
