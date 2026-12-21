@@ -81,6 +81,7 @@ end
         kmax = maxLayerCell[iCell]
         zb = -BottomGeomDepth[iCell]
         GeomZInterface[kmax+1, iCell] = zb
+        kmax + 1 != N + 1 && (GeomZInterface[N+1, iCell] = FillValueReal)
         accum = zero(eltype(GeomZMid))
         for kk in 1:N
             k = N + 1 - kk            # bottom-up
@@ -89,6 +90,10 @@ end
                 accum += dz
                 GeomZInterface[k, iCell] = zb + accum
                 GeomZMid[k, iCell] = zb + accum - 0.5 * dz
+            else
+                # inactive: Omega's fill value (see compute_geom_z!)
+                GeomZMid[k, iCell] = FillValueReal
+                k != kmax + 1 && (GeomZInterface[k, iCell] = FillValueReal)
             end
         end
         SshCell[iCell] = GeomZInterface[kmin, iCell]
@@ -101,6 +106,22 @@ end
 
 Geometric height, integrated upward from `z = -BottomGeomDepth` with layer
 thickness `dz_k = RhoSw * SpecVol_k * h~_k`; `SshCell = GeomZInterface[kmin]`.
+
+Entries outside the active range (interfaces `k < kmin` or `k > kmax + 1`,
+midpoints `k < kmin` or `k > kmax`) are set to Omega's `FillValueReal`
+(9.969209968386869e36). In Omega these arrays are filled with it when they are
+attached to their IO fields (`Field::attachData`) and `computeGeomZHeight` never
+writes there, so they hold it at every step. KPP's per-edge surface-layer
+average reads them: past a shallower neighbour's floor its loop test
+`SshEdge - (z_c + z_nbr)/2 < SurfLayerDepth` stays true, the first such layer
+gets a ~5e36 m thickness and the following ones 0 (`(z + Fill)/2` rounds to
+`Fill/2`), so the edge average becomes the edge's bottom velocity and its
+resolved shear ~0. Zeros instead (the earlier behaviour) added one spurious
+O(10 m) layer (u-oi240 NormalVelocity after 1 day: 1.4e-6 from Omega with
+zeros, bitwise with the fill value and Omega's libm/operation order elsewhere).
+The values stay finite: forward quantities reach ~5e36 (SumThickE); the reverse
+pass forms SumThickE^2 ~ 2.5e73 and 1/SumThickE^2 ~ 4e-74, far from
+overflow/underflow, so no Inf or NaN arises in the forward or the adjoint.
 """
 function compute_geom_z!(GeomZInterface, GeomZMid, SshCell, PseudoThickness, SpecVol,
                          BottomGeomDepth, minLayerCell, maxLayerCell; nthreads=NTHREADS)

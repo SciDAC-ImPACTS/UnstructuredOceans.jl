@@ -33,6 +33,7 @@ oneAPI = "8f75cd03-7ff8-4ecb-9b8f-daf728133b1b"
 [extensions]
 UnstructuredOceansAMDGPUExt = "AMDGPU"
 UnstructuredOceansCUDAExt = "CUDA"
+UnstructuredOceansCUDAEnzymeExt = ["CUDA", "Enzyme"]
 UnstructuredOceansCheckpointingExt = ["Checkpointing", "Enzyme"]
 UnstructuredOceansEnzymeExt = "Enzyme"
 UnstructuredOceansoneAPIExt = "oneAPI"

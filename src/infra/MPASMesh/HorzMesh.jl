@@ -388,9 +388,28 @@ and the edge sign fields). `momentumDel2` sets the Laplacian viscosity ``\\nu_2`
 Wind-stress forcing now lives in [`ForcingVars`](@ref) on the [`Mesh`](@ref),
 built separately (see `ocn_setup_mesh`), not on the horizontal mesh.
 """
+# Omega HorzMesh::computeCoriolis (Omega develop, PR #714): on a spherical mesh
+# the Coriolis parameter is 2 Omega sin(lat) at cells, edges and vertices, with
+# Omega = pcd::angular_velocity (7292115e-11 rad/s, GRS80); any fCell/fEdge/fVertex
+# in the mesh file is ignored. Planar meshes keep the values read from the file.
+# Computed on the host with the C library sin, as Omega's CPU build.
+const OMEGA_TWO_OMEGA = 2.0 * 7292115.0e-11
+
+function compute_sphere_coriolis!(ds, PrimaryMesh, DualMesh, edges)
+    sph = lowercase(strip(string(global_attrib(ds, ("on_a_sphere", "OnSphere"), "NO"))))
+    sph in ("yes", "true") || return nothing
+    for (f, name) in ((PrimaryMesh.fᶜ, "latCell"), (DualMesh.fᵛ, "latVertex"), (edges.fᵉ, "latEdge"))
+        haskey(ds, name) || error("spherical mesh without $name: cannot compute the Coriolis parameter")
+        lat = Array{Float64}(ds[name][:])
+        f .= OMEGA_TWO_OMEGA .* libm_sin.(lat)
+    end
+    return nothing
+end
+
 function read_horz_mesh(meshPath::String; backend=KA.CPU(),
                       momentumDel2::Float64 = 0.0,
-                      momentumDel4::Float64 = 0.0, del4DivFactor::Float64 = 1.0)
+                      momentumDel4::Float64 = 0.0, del4DivFactor::Float64 = 1.0,
+                      sphere_coriolis::Bool = false)
 
     ds = open_model_dataset(meshPath)
 
@@ -398,6 +417,7 @@ function read_horz_mesh(meshPath::String; backend=KA.CPU(),
     DualMesh    = read_dual_mesh(ds)
     edges       = read_edge_info(ds; momentumDel2 = momentumDel2,
                                  momentumDel4 = momentumDel4, del4DivFactor = del4DivFactor)
+    sphere_coriolis && compute_sphere_coriolis!(ds, PrimaryMesh, DualMesh, edges)
     
     # set the edge sign on cells (primary mesh)
     sign_index_field!(PrimaryMesh, edges)

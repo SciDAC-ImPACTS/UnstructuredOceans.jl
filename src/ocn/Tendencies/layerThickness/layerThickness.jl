@@ -6,7 +6,7 @@ using UnPack
 using KernelAbstractions 
 using GPUArraysCore: @allowscalar
 using UnstructuredOceans: TendencyVars, PrognosticVars, DiagnosticVars, Mesh, ZeroOutVector!,
-            DEFAULT_NTHREADS, control_array
+            DEFAULT_NTHREADS, control_array, static_foreach
 
 const KA = KernelAbstractions
 

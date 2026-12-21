@@ -17,6 +17,9 @@ import UnstructuredOceans: MPASMesh, Clock, OneTimeAlarm, PeriodicAlarm
 # of Enzyme tracing into CUDA kernel compilation code that involves Module types.
 Enzyme.EnzymeRules.inactive_type(::Type{<:KA.Kernel}) = true
 
+# Stop-gradient of the FCT limiter's tie rules (TracerTendency.fct_redirect, fct_factor)
+Enzyme.EnzymeRules.inactive(::typeof(UnstructuredOceans.TracerTendency.fct_nodiff), args...) = true
+
 # Mesh geometry is never differentiable. These inactive_type declarations cover
 # the full type hierarchy so Enzyme's static analysis never treats mesh-derived
 # CuArrays as potentially-active. Without this, two failure modes occur:
@@ -95,5 +98,14 @@ function UnstructuredOceans.ocn_run_loop_fwd!(model::OceanModel, d_model::OceanM
              Const(nsteps))
     return nothing
 end
+
+# The C library pow (CLibm.c_pow, a ccall that Enzyme cannot see into) used by the
+# CPU kernels for bitwise agreement with Omega: d/dx x^y = y x^(y-1),
+# d/dy x^y = x^y log(x) (taken as 0 at x = 0, its limit for y > 0, instead of
+# 0 * -Inf = NaN). On GPUs libm_pow is overlaid with the device pow and this rule
+# is not used.
+Enzyme.EnzymeRules.@easy_rule(UnstructuredOceans.CLibm.c_pow(x::Float64, y::Float64),
+    @setup(),
+    (y * UnstructuredOceans.CLibm.c_pow(x, y - 1.0), x == 0.0 ? 0.0 : Ω * log(x)))
 
 end # module UnstructuredOceansEnzymeExt

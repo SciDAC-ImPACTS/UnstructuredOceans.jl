@@ -90,6 +90,11 @@ end
             # checkpointed adjoints of the shallow-water Polaris configurations
             # (manufactured_solution x4, geostrophic, barotropic_gyre; Phase 1)
             include_isolated("enzyme/test_Enzyme_polaris_sw.jl")
+            # the same gyre on the Omega multilayer path (one layer, SplitExplicitRK2)
+            include_isolated("enzyme/test_Enzyme_omega_gyre.jl")
+            # code paths of the Omega develop (0e560b5d30) re-sync: shortwave in
+            # SurfaceTracerFlux and KPP B0, sea-ice meltwater enthalpy guard
+            include_isolated("enzyme/test_Enzyme_omega_develop.jl")
             # checkpointed adjoints of the tracer-transport configurations
             # (sphere rotation/nondivergent with FCT and order 2, merry_go_round;
             # FCT switch log, correlated tracers, backward transport; Phase 2)

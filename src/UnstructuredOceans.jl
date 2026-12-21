@@ -31,6 +31,8 @@ module UnstructuredOceans
     using Dates, Printf, YAML, NCDatasets, UnPack, Statistics, Logging, KernelAbstractions
 
     include("Architectures.jl")
+    # C library math (glibc libm) for bitwise agreement with Omega's CPU build
+    include("base/CLibm.jl")
 
     # include infrastructure code
     # (Should all of this just be it's own module which is imported here?)

@@ -68,7 +68,9 @@ weighted mean over the cells around both edge vertices
 ([`interp_cell_to_edge_isotropic`](@ref), Omega's default).
 
 The projection uses the host-side edge geometry (`angleEdge`, `cellsOnEdge`) of
-`horzMesh`; the result is moved to `backend`.
+`horzMesh` and the C library `cos`/`sin`, as `cos(AngleEdge) * Zonal + sin(AngleEdge) *
+Meridional` (Omega's `SfcStressForcingVars::computeVarsOnEdge`, whose `Kokkos::cos/sin` are
+the C library's in its CPU build); the result is moved to `backend`.
 """
 function build_forcing(horzMesh, forcing_fp::AbstractString;
                        rho::Float64 = 1000.0, use_wind_stress::Bool = true,
@@ -91,8 +93,9 @@ function build_forcing(horzMesh, forcing_fp::AbstractString;
                 τz_e = interp_cell_to_edge_isotropic(horzMesh, τz_c)
                 τm_e = interp_cell_to_edge_isotropic(horzMesh, τm_c)
                 for iEdge in 1:nEdges
-                    windStressEdge[iEdge] = (τz_e[iEdge] * cos(angleEdge[iEdge]) +
-                                             τm_e[iEdge] * sin(angleEdge[iEdge])) / rho
+                    # Omega SfcStressForcingVars::computeVarsOnEdge, in its order
+                    windStressEdge[iEdge] = (libm_cos(angleEdge[iEdge]) * τz_e[iEdge] +
+                                             libm_sin(angleEdge[iEdge]) * τm_e[iEdge]) / rho
                 end
             elseif interp === :anisotropic
                 for iEdge in 1:nEdges
@@ -100,8 +103,8 @@ function build_forcing(horzMesh, forcing_fp::AbstractString;
                     c2 = cellsOnEdge[2, iEdge]
                     τz_e = (c1 == 0 ? τz_c[c2] : (c2 == 0 ? τz_c[c1] : 0.5*(τz_c[c1] + τz_c[c2])))
                     τm_e = (c1 == 0 ? τm_c[c2] : (c2 == 0 ? τm_c[c1] : 0.5*(τm_c[c1] + τm_c[c2])))
-                    windStressEdge[iEdge] = (τz_e * cos(angleEdge[iEdge]) +
-                                             τm_e * sin(angleEdge[iEdge])) / rho
+                    windStressEdge[iEdge] = (libm_cos(angleEdge[iEdge]) * τz_e +
+                                             libm_sin(angleEdge[iEdge]) * τm_e) / rho
                 end
             else
                 throw(ArgumentError("unknown cell-to-edge interpolation $interp " *
@@ -143,7 +146,9 @@ function interp_cell_to_edge_isotropic(horzMesh, cellField::AbstractVector)
                 area += a
             end
         end
-        out[iEdge] = area > 0 ? acc / area : 0.0
+        # Omega interpolateIsotropic: InvAreaAccum = 1 / AreaAccum; Accum * InvAreaAccum
+        # (1 ulp from acc / area on about a quarter of the edges)
+        out[iEdge] = area > 0 ? acc * (1.0 / area) : 0.0
     end
     return out
 end

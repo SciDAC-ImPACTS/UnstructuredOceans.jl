@@ -546,6 +546,8 @@ const _FILL_REAL = 9.969209968386869e36
 const _FILL_I4 = Int32(-2147483647)
 const _KPP_FILLED = ("OSBLDepth", "OSBLDepthIndex", "VertNonLocalFlux", "BulkRichardsonNumber",
                      "BulkRichardsonShear", "UnresolvedShear", "BuoyancyJump", "TurbulentVelocityScale")
+# GeomZ*: fill value outside each column's active layers (OmegaVertCoord.compute_geom_z!)
+const _FILLED_REAL = ("GeomZMid", "GeomZInterface")
 _kppf(L, f, like; fill=false) = haskey(L.a, :kpp) ? getfield(L.a.kpp, f) :
     fill!(similar(Array(getfield(L.a, like))), fill ? _FILL_REAL : 0.0)
 # Omega's OSBLDepthIndex is 0-based
@@ -564,7 +566,8 @@ function io_define_layered!(ds, Setup, Mesh, contents; layered=nothing)
             push!(seen, name)
             T = (startswith(name, "M") && endswith(name, "LayerCell")) || name == "OSBLDepthIndex" ?
                 Int32 : Float64
-            fv = name in _KPP_FILLED ? (T == Int32 ? _FILL_I4 : _FILL_REAL) : nothing
+            fv = name in _KPP_FILLED ? (T == Int32 ? _FILL_I4 : _FILL_REAL) :
+                 name in _FILLED_REAL ? _FILL_REAL : nothing
             # (already in the file when appending to an existing history)
             haskey(ds, name) || defVar(ds, name, T, (dims..., "time"); fillvalue = fv,
                                        attrib = isempty(units) ? ["long_name" => long] :

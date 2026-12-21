@@ -30,7 +30,8 @@ const KA = KernelAbstractions
 using ..OmegaConstants
 
 export NSFLUX, SFLUX_NAMES, sfc_thickness_forcing!, sfc_tracer_forcing!,
-       penetrating_shortwave!, ct_freezing
+       penetrating_shortwave!, ct_freezing, sfc_shortwave_transmission,
+       sfc_shortwave_transmission_below_depth
 
 const NTHREADS = 64
 
@@ -96,24 +97,55 @@ end
 @noinline _ice_divisor(useIce, sifw) = ifelse(useIce, sifw, 1.0)
 
 """
-SurfaceFlux.h `sfcHeatFluxWithoutMassEnthalpy` (W m-2): the surface heat flux
-that drives the KPP buoyancy forcing.
+SurfaceFlux.h `sfcSeaIceLiqEnthalpy` (W m-2, Omega develop): enthalpy of the
+sea-ice meltwater at its freezing CT; the meltwater salinity is
+`SeaIceSaltFlux/SeaIceFreshWaterFlux` when both are positive and it is below
+`SaTop` (Omega PR #773 guard), else `SaTop`. `PTopDb` is the top-layer pressure
+in dbar (`P*Pa2Db`; Omega's `calcCtFreezing(P [Pa])` forms the same
+`P*Pa2Db*1e-4`).
 """
-@inline function sfc_heat_flux_without_mass_enthalpy(F, c, SaTop, PTopDb, code)
+@inline function sfc_sea_ice_liq_enthalpy(F, c, SaTop, PTopDb, code)
     sifw = F[IFX_SIFW, c]
     sisalt = F[IFX_SISALT, c]
     # The quotient is formed with a guarded divisor, computed in a separate
     # (non-inlined) function so that the compiler cannot specialize it inside
     # the branch: otherwise the 0/0 of the unused branch is evaluated
     # speculatively and its reverse-mode adjoint is NaN. Values are unchanged.
-    useIce = sifw > 0.0 && sisalt > 0.0
+    useIce = sifw > 0.0 && sisalt > 0.0 && sisalt * Salt2PPt < SaTop * sifw
     q = sisalt / _ice_divisor(useIce, sifw)
     SaSeaIce = ifelse(useIce, q * Salt2PPt, SaTop)
-    liq = sifw * Cp0Sw * ct_freezing(code, SaSeaIce, PTopDb, 0.0)
+    return sifw * Cp0Sw * ct_freezing(code, SaSeaIce, PTopDb, 0.0)
+end
+
+"""
+SurfaceFlux.h `sfcHeatFluxWithoutMassEnthalpy` (W m-2): the surface heat flux
+that drives the KPP buoyancy forcing.
+"""
+@inline function sfc_heat_flux_without_mass_enthalpy(F, c, SaTop, PTopDb, code)
+    liq = sfc_sea_ice_liq_enthalpy(F, c, SaTop, PTopDb, code)
     return F[IFX_LWUP, c] + F[IFX_LWDOWN, c] + F[IFX_SW, c] + F[IFX_SENSIBLE, c] +
            F[IFX_SIHEAT, c] - liq + F[IFX_LATENT, c] +
            (F[IFX_SNOW, c] + F[IFX_ICERUNOFF, c]) * -LatIce
 end
+
+"""
+SurfaceFlux.h `sfcShortWaveTransmission` (Omega develop): fraction of the
+surface shortwave flux below `Depth` (three-band exponential profile).
+"""
+@inline sfc_shortwave_transmission(Depth, NearIrFraction, NearIrCoeff, RedFraction, Kr,
+                                   BlueFraction, Kb) =
+    NearIrFraction * exp(-NearIrCoeff * Depth) + RedFraction * exp(-Kr * Depth) +
+    BlueFraction * exp(-Kb * Depth)
+
+"""
+SurfaceFlux.h `sfcShortWaveTransmissionBelowDepth` (Omega develop, PR #747):
+the transmission below `SurfaceBuoyancyDepth`, 0 in columns not deeper than it.
+"""
+@inline sfc_shortwave_transmission_below_depth(SBD, ColumnDepth, NearIrFraction, NearIrCoeff,
+                                               RedFraction, Kr, BlueFraction, Kb) =
+    ColumnDepth <= SBD ? 0.0 :
+    sfc_shortwave_transmission(SBD, NearIrFraction, NearIrCoeff, RedFraction, Kr,
+                               BlueFraction, Kb)
 
 # ---------------------------------------------------------------------------
 # SfcThicknessForcingOnCell
@@ -140,8 +172,8 @@ end
 # SfcTracerForcingOnCell
 # ---------------------------------------------------------------------------
 @kernel function sfc_tracer_kernel!(tend, sfcTrFlux, tr, F, minLC,
-                                    maxLC, ::Val{IT}, ::Val{IS}, ::Val{Teos},
-                                    ::Val{SW}) where {IT, IS, Teos, SW}
+                                    maxLC, pMid, ::Val{IT}, ::Val{IS}, ::Val{Teos},
+                                    ::Val{SW}, code) where {IT, IS, Teos, SW}
     c = @index(Global, Linear)
     @inbounds begin
         kt = minLC[c]
@@ -161,12 +193,26 @@ end
                            (F[IFX_SNOW, c] + F[IFX_ICERUNOFF, c]) * PotEnthalpyIce
                 TempFlux = HeatFlux * HFluxFac
                 tend[IT, kt, c] += TempFlux
-                sfcTrFlux[IT, c] = TempFlux
+                # Omega develop (#704, #734): SurfaceTracerFlux (the KPP non-local
+                # flux) is the direct heat flux without the CT-neutral mass-flux
+                # enthalpy (ExtraEnergy) and without the sea-ice meltwater enthalpy.
+                # River runoff is not spread (RiverRunoffFrac = 1), so the spread
+                # enthalpy is River * 0 * PotEnthalpyFwIn, kept for Omega's sum order.
+                ExtraEnergy = (F[IFX_RAIN, c] + F[IFX_RIVER, c]) * PotEnthalpyFwIn +
+                              F[IFX_EVAP, c] * PotEnthalpyFwOut +
+                              (F[IFX_SNOW, c] + F[IFX_ICERUNOFF, c]) * (PotEnthalpyIce + LatIce)
+                SaTopForIce = IS > 0 ? tr[IS, kt, c] : 0.0
+                SeaIceLiq = sfc_sea_ice_liq_enthalpy(F, c, SaTopForIce, pMid[kt, c] * Pa2Db, code)
+                SpreadRunoff = F[IFX_RIVER, c] * (1.0 - 1.0) * PotEnthalpyFwIn
+                sfcTrFlux[IT, c] = (HeatFlux + SpreadRunoff - ExtraEnergy - SeaIceLiq) * HFluxFac
             end
             if IS > 0
                 SaltFlux = F[IFX_SISALT, c] * SFluxFac
                 tend[IS, kt, c] += SaltFlux
-                sfcTrFlux[IS, c] = SaltFlux
+                # Omega develop (#704): the fresh-water dilution of the top salinity
+                FreshWaterFlux = sfc_fresh_water_flux(F, c)
+                SaTop = tr[IS, kt, c]
+                sfcTrFlux[IS, c] = SaltFlux - FreshWaterFlux * SaTop / RhoSw
             end
         end
     end
@@ -181,10 +227,15 @@ SfcTracerForcingOnCell on the top layer of every cell; also sets
 is false when the penetrating-shortwave term distributes the shortwave flux.
 """
 function sfc_tracer_forcing!(tend, sfcTrFlux, tr, F, minLC, maxLC; iTemp::Int, iSalt::Int,
-                             teos10::Bool, include_shortwave::Bool, nthreads=NTHREADS)
-    sfc_tracer_kernel!(KA.get_backend(tend), nthreads)(tend, sfcTrFlux, tr, F, minLC, maxLC,
+                             teos10::Bool, include_shortwave::Bool, pMid=nothing,
+                             code=Val(teos10 ? 2 : 1), nthreads=NTHREADS)
+    # pMid (top-layer pressure, Pa) enters only the sea-ice meltwater enthalpy of
+    # SurfaceTracerFlux; without it (unit tests) the pressure is taken as 0
+    pm = pMid === nothing ? KA.zeros(KA.get_backend(tend), Float64, size(tend, 2), size(tend, 3)) :
+         pMid
+    sfc_tracer_kernel!(KA.get_backend(tend), nthreads)(tend, sfcTrFlux, tr, F, minLC, maxLC, pm,
                                                        Val(iTemp), Val(iSalt), Val(teos10),
-                                                       Val(include_shortwave),
+                                                       Val(include_shortwave), code,
                                                        ndrange=size(tend, 3))
     return tend
 end
@@ -199,8 +250,8 @@ end
 end
 
 @kernel function penetrating_sw_kernel!(tend, zInt, F, kRed,
-                                        kBlue, P, minLC, maxLC,
-                                        ::Val{IT}, ::Val{N}) where {IT, N}
+                                        kBlue, P, minLC, maxLC, sfcTrFlux,
+                                        ::Val{IT}, ::Val{N}, ::Val{KF}) where {IT, N, KF}
     c = @index(Global, Linear)
     @inbounds begin
         kt = minLC[c]; kb = maxLC[c]
@@ -215,6 +266,14 @@ end
                     tend[IT, k, c] += (ftop - fbot) * HFluxFac
                     ftop = fbot
                 end
+            end
+            if KF
+                # Omega develop (#704, #747): the shortwave absorbed above
+                # SurfaceBuoyancyDepth (P[5]) joins the KPP non-local temperature flux
+                ColumnDepth = abs(zInt[kb+1, c] - Zs)
+                Transmission = sfc_shortwave_transmission_below_depth(P[5], ColumnDepth, P[1], P[2],
+                                                                      P[3], Kr, P[4], Kb)
+                sfcTrFlux[IT, c] += F[IFX_SW, c] * (1.0 - Transmission) * HFluxFac
             end
         end
     end
@@ -231,10 +290,11 @@ RedFraction, BlueFraction]` (device vector); `kRed`, `kBlue` are the per-cell
 extinction coefficients (`ExtinctionCoeffRedCell`, `ExtinctionCoeffBlueCell`).
 """
 function penetrating_shortwave!(tend, zInt, F, kRed, kBlue, P, minLC, maxLC; iTemp::Int,
-                                nthreads=NTHREADS)
+                                sfcTrFlux=nothing, nthreads=NTHREADS)
     N = size(tend, 2)
     penetrating_sw_kernel!(KA.get_backend(tend), nthreads)(tend, zInt, F, kRed, kBlue, P, minLC,
-                                                           maxLC, Val(iTemp), Val(N),
+                                                           maxLC, sfcTrFlux, Val(iTemp), Val(N),
+                                                           Val(sfcTrFlux !== nothing),
                                                            ndrange=size(tend, 3))
     return tend
 end

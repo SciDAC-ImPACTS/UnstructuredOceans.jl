@@ -425,7 +425,8 @@ eos_coeffs(::AbstractEos, like) = similar(like, 3) .= 0
 
 @inline function point_specvol_and_derivs(::Val{1}, Ct, Sa, P, c)
     sv = specvol_linear(Ct, Sa, c[1], c[2], c[3])
-    return (sv, -c[1] * sv * sv, -c[2] * sv * sv, zero(sv))
+    # Omega develop (#598): -DRhodT * Math::pow<2>(Sv)
+    return (sv, -c[1] * (sv * sv), -c[2] * (sv * sv), zero(sv))
 end
 @inline point_specvol_and_derivs(::Val{2}, Ct, Sa, P, c) = specvol_teos10_and_derivs(Ct, Sa, P)
 @inline point_specvol_and_derivs(::Val{3}, Ct, Sa, P, c) = (1.0 / RhoSw, 0.0, 0.0, 0.0)

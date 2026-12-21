@@ -1,11 +1,13 @@
 # Prescribed velocity (Omega TimeStepper::prescribeVelocity, State.PrescribeVelocityType).
 #
 # Omega calls prescribeState at the start of every Runge-Kutta stage on the
-# stage state, with a "forcing stage time" that, in RungeKutta4Stepper::doStep,
-# is *accumulated* stage by stage (ForcingStageTime += RKA[stage] * dt), i.e.
-# it is t^n, t^n + dt/2, t^n + dt and t^n + 2dt for the four stages (the
-# tendencies themselves are evaluated at t^n + RKC[stage] dt). This port
-# reproduces those times exactly so the transport matches Omega.
+# stage state. In Omega develop (PR #715, 0e560b5d30) RungeKutta4Stepper::doStep
+# prescribes the provisional state of stage s at the stage time
+# t^n + RKC[s] dt (t^n, t^n + dt/2, t^n + dt/2, t^n + dt), the time at which the
+# tendencies are evaluated. (Omega e17561c accumulated ForcingStageTime +=
+# RKA[s] dt, i.e. t^n, t^n + dt/2, t^n + dt, t^n + 2dt.) Develop also prescribes
+# the new state at t^{n+1} at the end of the step (PR #737), which for these
+# modes equals the prescribe of prepareNextStep that this port already does.
 #
 # - `PrescribeNone`, `PrescribeInit`: no-op inside a step (for "Init" Omega copies
 #   the stage state's velocity onto itself; the velocity stays at its initial
