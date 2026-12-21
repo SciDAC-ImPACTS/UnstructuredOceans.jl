@@ -29,6 +29,9 @@ module UnstructuredOceans
     # include infrastructure code
     # (Should all of this just be it's own module which is imported here?)
     include("infra/Config.jl")
+    # Omega physical constants (single definition; OmegaConfig and the M3
+    # column-physics modules below all use these)
+    include("ocn/OmegaConstants.jl")
     include("infra/OmegaConfig.jl")
     include("infra/TimeManager.jl")
     include("infra/MPASMesh/MPASMesh.jl")
@@ -36,6 +39,15 @@ module UnstructuredOceans
 
 
     include("ocn/Operators.jl")
+
+    # Milestone 3 (Omega port): standalone column physics, not yet wired into
+    # the tendencies/stepper (OmegaConstants is included above, before OmegaConfig)
+    include("base/TriDiagSolvers.jl")
+    include("ocn/OmegaEos.jl")
+    include("ocn/OmegaVertCoord.jl")
+    include("ocn/OmegaPGrad.jl")
+    include("ocn/OmegaVertMix.jl")
+    export OmegaConstants, TriDiagSolvers, OmegaEos, OmegaVertCoord, OmegaPGrad, OmegaVertMix
     include("ocn/PrognosticVars.jl")
     include("ocn/DiagnosticVars.jl")
 

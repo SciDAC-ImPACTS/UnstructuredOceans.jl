@@ -9,8 +9,9 @@
 # terms to read. Option names follow Omega's `configs/Default.yml`.
 
 # Omega's physical constants (Physical Constants Dictionary, pcd_const.h)
-const OMEGA_GRAVITY = 9.80665   # standard_acceleration_of_gravity [m s^-2]
-const OMEGA_RHO_SW  = 1026.0    # seawater_density_reference [kg m^-3]
+# (defined once in ocn/OmegaConstants.jl: Gravity = 9.80665, RhoSw = 1026.0)
+const OMEGA_GRAVITY = OmegaConstants.Gravity   # standard_acceleration_of_gravity [m s^-2]
+const OMEGA_RHO_SW  = OmegaConstants.RhoSw     # seawater_density_reference [kg m^-3]
 
 """Whether a loaded yaml dict is an Omega config (top-level `Omega:` group)."""
 is_omega_config(d::AbstractDict) = haskey(d, "Omega")
