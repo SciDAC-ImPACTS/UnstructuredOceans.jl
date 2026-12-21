@@ -201,24 +201,28 @@ end
         end
         padfd("olh_ke_grad! wrt KE", kg, ke; rel=1e-2)
         div = 1e-5 .* randn(rng, PN, pnC); rv = 1e-5 .* randn(rng, PN, pnV)
-        vd(x, d) = begin
+        # (s: the per-edge HorzMesh mesh scaling, `nothing` when off)
+        vd(x, d, s=nothing) = begin
             out = zeros(PN, pnE)
             UOP.olh_vel_diff!(pbe, 64)(out, d, rv, PE.cellsOnEdge, PE.verticesOnEdge, PE.dcEdge,
-                                       PE.dvEdge, x, pa.minLEB, pa.maxLET, PVN, ndrange=pnE)
+                                       PE.dvEdge, x, s, pa.minLEB, pa.maxLET, PVN, ndrange=pnE)
             pwsum(we, out)
         end
         padfd("olh_vel_diff! wrt viscosity", x -> vd(x, div), [10.0])
         padfd("olh_vel_diff! wrt divergence", x -> vd([10.0], x), div; rel=1e-2)
+        scale = 1 .+ 0.2 .* rand(rng, pnE)
+        padfd("olh_vel_diff! wrt mesh scaling", x -> vd([10.0], div, x), scale)
         d2d = 1e-12 .* randn(rng, PN, pnC); d2v = 1e-12 .* randn(rng, PN, pnV)
-        hd(x, d) = begin
+        hd(x, d, s=nothing) = begin
             out = zeros(PN, pnE)
             UOP.olh_vel_hyperdiff!(pbe, 64)(out, d, d2v, PE.cellsOnEdge, PE.verticesOnEdge,
-                                            PE.dcEdge, PE.dvEdge, x, pa.minLEB, pa.maxLET, PVN,
-                                            ndrange=pnE)
+                                            PE.dcEdge, PE.dvEdge, x, s, pa.minLEB, pa.maxLET,
+                                            PVN, ndrange=pnE)
             pwsum(we, out)
         end
         padfd("olh_vel_hyperdiff! wrt [ViscDel4, DivFactor]", x -> hd(x, d2d), [1.2e11, 1.0])
         padfd("olh_vel_hyperdiff! wrt Del2DivCell", x -> hd([1.2e11, 1.0], x), d2d; rel=1e-2)
+        padfd("olh_vel_hyperdiff! wrt mesh scaling", x -> hd([1.2e11, 1.0], d2d, x), scale .^ 3)
     end
     @testset "vertical tracer advection on the active layers" begin
         tr = 10 .+ rand(rng, 2, PN, pnC); ww = 1e-5 .* randn(rng, PN + 1, pnC)

@@ -59,6 +59,8 @@ module UnstructuredOceans
     # This infrastructure code is lower down b/c it depends on Prog/Diag structures
     # for now, so those have to be defined before it can be included
     include("infra/OutPut.jl")
+    # Omega-compatible restart read/write (Milestone 5)
+    include("infra/Restart.jl")
 
     include("ocn/Tendencies/TendencyVars.jl")
     include("ocn/Tendencies/normalVelocity/normalVelocity.jl")

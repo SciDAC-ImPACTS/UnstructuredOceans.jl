@@ -254,17 +254,23 @@ end
     end
 end
 
-# VelocityDiffusionOnEdge (MeshScalingDel2 = 1)
+# Omega HorzMesh MeshScalingDel2/Del4: a per-edge factor on the viscosity,
+# applied as ViscDel * MeshScaling * Del2U (`nothing`: MeshScalingEnable off;
+# ν * 1.0 is exactly ν, so unscaled runs are unchanged)
+@inline _mesh_scaling(::Nothing, e) = 1.0
+@inline _mesh_scaling(s::AbstractVector, e) = @inbounds s[e]
+
+# VelocityDiffusionOnEdge
 @kernel function olh_vel_diff!(tend, @Const(div), @Const(relVort), @Const(cellsOnEdge),
                                @Const(verticesOnEdge), @Const(dcEdge), @Const(dvEdge), visc,
-                               @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
+                               scaling, @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
         v0 = verticesOnEdge[1, e]; v1 = verticesOnEdge[2, e]
         invDc = 1.0 / dcEdge[e]
         invDv = 1.0 / dvEdge[e]
-        nu = visc[1]
+        nu = visc[1] * _mesh_scaling(scaling, e)
         kmin = minLEB[e]; kmax = maxLET[e]
         for k in 1:N
             if k >= kmin && k <= kmax
@@ -276,10 +282,10 @@ end
     end
 end
 
-# VelocityHyperDiffOnEdge (MeshScalingDel4 = 1); del4 = [ViscDel4, DivFactor]
+# VelocityHyperDiffOnEdge; del4 = [ViscDel4, DivFactor]
 @kernel function olh_vel_hyperdiff!(tend, @Const(del2Div), @Const(del2Vort), @Const(cellsOnEdge),
                                     @Const(verticesOnEdge), @Const(dcEdge), @Const(dvEdge),
-                                    @Const(del4), @Const(minLEB), @Const(maxLET),
+                                    @Const(del4), scaling, @Const(minLEB), @Const(maxLET),
                                     ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
@@ -287,7 +293,7 @@ end
         v0 = verticesOnEdge[1, e]; v1 = verticesOnEdge[2, e]
         invDc = 1.0 / dcEdge[e]
         invDv = 1.0 / dvEdge[e]
-        nu4 = del4[1]; divFactor = del4[2]
+        nu4 = del4[1] * _mesh_scaling(scaling, e); divFactor = del4[2]
         kmin = minLEB[e]; kmax = maxLET[e]
         for k in 1:N
             if k >= kmin && k <= kmax
@@ -378,24 +384,27 @@ end
 VelocityDiffusionOnEdge (del2) and VelocityHyperDiffOnEdge (del4) added to
 `tend`. `viscDel2 === nothing` uses the mesh viscosity `Edges.momentumDel2`
 (a 1-element device array, as everywhere else); del4 uses `Edges.momentumDel4`
-= [ViscDel4, DivFactor].
+= [ViscDel4, DivFactor]. With HorzMesh MeshScalingEnable, `L.a.meshScaling`
+holds the per-edge MeshScalingDel2/Del4 (see `omega_mesh_scaling`).
 """
 function layered_mixing_tendency!(L, tend, Mesh; viscDel2=nothing, nthreads=DEFAULT_NTHREADS)
     o = layered_options(L); a = L.a; H = a.horz
+    ms = get(a, :meshScaling, nothing)          # HorzMesh MeshScalingDel2/Del4
     VN, _, _ = _val_sizes(Mesh)
     E = Mesh.HorzMesh.Edges
     backend = KA.get_backend(tend)
     if o.del2
         visc = viscDel2 === nothing ? E.momentumDel2 : viscDel2
         olh_vel_diff!(backend, nthreads)(tend, H.velDivCell, H.relVortV, E.cellsOnEdge,
-                                         E.verticesOnEdge, E.dcEdge, E.dvEdge, visc, a.minLEB,
-                                         a.maxLET, VN, ndrange=E.nEdges)
+                                         E.verticesOnEdge, E.dcEdge, E.dvEdge, visc,
+                                         ms === nothing ? nothing : ms.del2, a.minLEB, a.maxLET,
+                                         VN, ndrange=E.nEdges)
     end
     if o.del4
         olh_vel_hyperdiff!(backend, nthreads)(tend, H.del2DivCell, H.del2RelVortV, E.cellsOnEdge,
                                               E.verticesOnEdge, E.dcEdge, E.dvEdge,
-                                              E.momentumDel4, a.minLEB, a.maxLET, VN,
-                                              ndrange=E.nEdges)
+                                              E.momentumDel4, ms === nothing ? nothing : ms.del4,
+                                              a.minLEB, a.maxLET, VN, ndrange=E.nEdges)
     end
     return nothing
 end

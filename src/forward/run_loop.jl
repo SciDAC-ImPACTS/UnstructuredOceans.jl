@@ -69,10 +69,12 @@ Keyword arguments:
 Returns `nothing`; `Prog` holds the final state on return.
 """
 function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simulationAlarm, outputAlarm;
-                      print_interval=500, output_ds=nothing, physics=(;), simTime=nothing)
+                      print_interval=500, output_ds=nothing, physics=(;), simTime=nothing,
+                      restart=nothing, histories=())
     Mesh = Setup.mesh
 
-    total_ms    = Dates.value(Millisecond(simulationAlarm.ringTime - clock.startTime))
+    # (after a restart the clock starts at the restart time)
+    total_ms    = Dates.value(Millisecond(simulationAlarm.ringTime - clock.currTime))
     dt_ms       = Dates.value(Millisecond(clock.timeStep))
     total_steps = total_ms ÷ dt_ms
     step        = 0
@@ -87,7 +89,7 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
 
     # frame 1 is the initial state written by io_initialize; next frame starts at 2
     frame        = 1
-    last_written = clock.startTime
+    last_written = clock.currTime
 
     while !is_ringing(simulationAlarm)
         advance!(clock)
@@ -118,9 +120,13 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
             end
             reset!(outputAlarm)
         end
-        # other Omega output streams of the multilayer runs (no-op otherwise)
-        output_ds !== nothing && io_write_extra_outputs(output_ds, Setup, Prog;
-                                                        layered=get(physics, :layered, nothing))
+        # Omega IOStream::writeAll: other history streams, and the RestartWrite
+        # stream (infra/Restart.jl)
+        for h in histories
+            history_maybe_write!(h, Setup, Prog; layered=get(physics, :layered, nothing))
+        end
+        restart === nothing || restart_maybe_write!(restart, Setup, Prog;
+                                                    layered=get(physics, :layered, nothing))
     end
 
     # Capture the final state if it wasn't already written at a checkpoint
@@ -129,6 +135,10 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
         io_write_timestep(output_ds, Setup, Prog, frame;
                                   layered=get(physics, :layered, nothing))
     end
+
+    restart === nothing || restart_maybe_write!(restart, Setup, Prog;
+                                                layered=get(physics, :layered, nothing), final=true)
+    foreach(history_finalize!, histories)
 
     elapsed = time() - t_start
     @printf("  Done: %d steps in %.1fs (%.1f steps/s)\n", step, elapsed, step / elapsed)

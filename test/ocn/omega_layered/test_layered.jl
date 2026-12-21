@@ -112,8 +112,7 @@ end
 
 @testset "Omega multilayer: unported switches raise errors" begin
     edits = [
-        "RayleighDamping" => s -> replace(s, r"RayleighDamping:\n    Enable: false" =>
-                                              "RayleighDamping:\n    Enable: true"),
+        # (Rayleigh damping is ported: test/ocn/omega_global/test_global_terms.jl)
         "tracer del4" => s -> replace(s, "EddyDiff4: 0.0" => "EddyDiff4: 1.0e9"),
         "Frazil" => s -> replace(s, "FrazilTendencyEnable: false" => "FrazilTendencyEnable: true"),
         "KE without PV" => s -> replace(s, "PVTendencyEnable: true" => "PVTendencyEnable: false"),
