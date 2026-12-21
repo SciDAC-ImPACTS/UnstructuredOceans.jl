@@ -47,7 +47,7 @@ function ocn_init(Config_filepath; backend=KA.CPU())
     # instead should happen within the `ocn_run` method, prior to entering 
     # the first time integration loop to ensure values are initialized 
     Diag = DiagnosticVars(Mesh; backend=backend)
-    Tend = TendencyVars(Mesh; backend=backend)
+    Tend = TendencyVars(Mesh; backend=backend, nTracers=size(Prog.tracers[end], 1))
 
     return Setup, Diag, Tend, Prog
 end 
@@ -161,7 +161,42 @@ function ocn_setup_mesh(Config::GlobalConfig; backend=KA.CPU())
                                           manufactured=manufactured, interp=interp,
                                           backend=backend)
 
-    return Mesh(h_mesh, v_mesh, constants, forcing)
+    transport = ocn_setup_transport(Config, mesh_fp, vert_fp, h_mesh, v_mesh; backend=backend)
+
+    return Mesh(h_mesh, v_mesh, constants, forcing, transport)
+end
+
+"""
+    ocn_setup_transport(Config, mesh_fp, vert_fp, h_mesh, v_mesh; backend) -> TransportVars or nothing
+
+Build the tracer-transport mesh data when the Omega config advects tracers or
+prescribes an analytic velocity: the high-order advection coefficients, the
+`VertCoordMovementWeights` (from the vertical-coordinate file; all ones when
+absent or invalid, as in Omega `VertCoord`), and the edge latitude/longitude.
+"""
+function ocn_setup_transport(Config, mesh_fp, vert_fp, h_mesh, v_mesh; backend=KA.CPU())
+    opts = omega_transport_options(Config, v_mesh.nVertLevels)
+    opts === nothing && return nothing
+    md = MPASMesh.open_model_dataset(mesh_fp)
+    on_sphere = lowercase(strip(string(MPASMesh.global_attrib(md, ("on_a_sphere", "OnSphere"), "NO")))) in ("yes", "true")
+    nE = h_mesh.Edges.nEdges
+    lat = haskey(md, "latEdge") ? Array{Float64}(md["latEdge"][:]) : zeros(nE)
+    lon = haskey(md, "lonEdge") ? Array{Float64}(md["lonEdge"][:]) : zeros(nE)
+    close(md)
+    nV = v_mesh.nVertLevels
+    w = ones(nV)
+    vd = MPASMesh.open_model_dataset(vert_fp)
+    if haskey(vd, "vertCoordMovementWeights") || haskey(vd, "VertCoordMovementWeights")
+        key = haskey(vd, "vertCoordMovementWeights") ? "vertCoordMovementWeights" : "VertCoordMovementWeights"
+        wr = vec(Array{Float64}(MPASMesh.read_first_time(vd[key], 1)))
+        (length(wr) == nV && sum(wr) >= 0 && any(!=(0), wr)) && (w = wr)
+    end
+    close(vd)
+    host_h = Adapt.adapt(Array, h_mesh)
+    host_v = Adapt.adapt(Array, v_mesh)
+    return TransportVars(host_h, host_v; order=opts.order, coef3rd=opts.coef3rd,
+                         vertCoef3rd=opts.coef3rd, on_sphere=on_sphere,
+                         movementWeights=w, latEdge=lat, lonEdge=lon, backend=backend)
 end
 
 function ocn_setup_clock(Config::GlobalConfig)

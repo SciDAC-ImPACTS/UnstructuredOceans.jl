@@ -402,6 +402,18 @@ function io_initialize_omega(output_filename, Setup::ModelSetup, Mesh, Prog)
     defVar(ds, "SshCell", Float64, ("NCells", "time");
            attrib = ["units" => "m", "long_name" => "sea surface height"])
 
+    # tracers, one variable per Omega tracer name (e.g. Debug1), dims as PseudoThickness
+    names = tracer_names(Setup.config)
+    nTr = size(Prog.tracers[end], 1)
+    if nTr > 0
+        length(names) == nTr || error("tracer names $names do not match $nTr tracers")
+        for name in names
+            defVar(ds, name, Float64, ("NVertLayers", "NCells", "time");
+                   attrib = ["long_name" => "tracer $name"])
+        end
+        ds.attrib["tracer_names"] = join(names, ",")
+    end
+
     io_write_omega_record(ds, Prog, 0.0, 1)
     return ds
 end
@@ -411,5 +423,11 @@ function io_write_omega_record(ds::NCDataset, Prog, t::Float64, frame::Int)
     ds["NormalVelocity"][:, :, frame]  = Prog.normalVelocity[end]
     ds["PseudoThickness"][:, :, frame] = Prog.layerThickness[end]
     ds["SshCell"][:, frame]            = Prog.ssh[end]
+    if haskey(ds.attrib, "tracer_names")
+        tr = Prog.tracers[end]
+        for (l, name) in enumerate(split(ds.attrib["tracer_names"], ","))
+            ds[name][:, :, frame] = tr[l, :, :]
+        end
+    end
     return nothing
 end

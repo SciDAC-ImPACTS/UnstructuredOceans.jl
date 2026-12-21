@@ -148,3 +148,39 @@ function omega_to_internal(raw::AbstractDict)
     end
     return namelist, streams
 end
+
+"""
+    tracer_names(Config) -> Vector{String}
+
+Omega tracer names in tracer-index order: the `Tracers` groups (`Base` first,
+then the remaining groups alphabetically; Omega orders them by config
+iteration), each group's names in order. Empty for MPAS-style configs.
+"""
+function tracer_names(Config)
+    config_has(Config.namelist, "omega") || return String[]
+    T = get(Config.namelist.dict["omega"], "Tracers", nothing)
+    T isa AbstractDict || return String[]
+    groups = sort(collect(keys(T)); by = g -> (string(g) == "Base" ? 0 : 1, string(g)))
+    names = String[]
+    for g in groups
+        v = T[g]
+        v === nothing && continue
+        append!(names, string.(v))
+    end
+    return names
+end
+
+"""
+    tracers_required(Config, nVertLevels=2) -> Bool
+
+Whether the Omega config transports its tracers (horizontal advection on, or
+vertical advection on with more than one layer), so the initial state must
+contain them.
+"""
+function tracers_required(Config, nVertLevels::Integer=2)
+    config_has(Config.namelist, "omega") || return false
+    isempty(tracer_names(Config)) && return false
+    T = get(Config.namelist.dict["omega"], "Tendencies", Dict())
+    return Bool(get(T, "TracerHorzAdvTendencyEnable", true)) ||
+           (nVertLevels > 1 && Bool(get(T, "TracerVertAdvTendencyEnable", true)))
+end

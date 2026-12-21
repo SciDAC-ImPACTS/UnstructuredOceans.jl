@@ -2,12 +2,13 @@ module UnstructuredOceans
 
     export ocn_run_loop, ocn_run_loop_fwd!, ocn_run_loop_checkpointed!, ocn_loss, OceanModel, ocn_step!, ocn_init, ocn_init_shadows, ocn_init_alarms, is_ringing, advance!, ocn_timestep, change_time_step!, reset!
     export RungeKutta4, ForwardEuler, ForwardBackward, UnsplitRK2, SplitExplicitRK2, parse_integrator,
-           integrator_from_config, split_explicit_init!, ocn_physics
+           integrator_from_config, split_explicit_init!, ocn_physics,
+           PrescribeNone, PrescribeInit, PrescribeNonDivergent, PrescribeDivergent
     export write_netcdf, io_initialize, io_write_timestep, io_finalize
     export Clock, OneTimeAlarm, PeriodicAlarm
 
     # MPASMesh
-    export VerticalMesh, read_horz_mesh, Mesh, HorzMesh, Constants, ForcingVars,
+    export VerticalMesh, read_horz_mesh, Mesh, HorzMesh, Constants, ForcingVars, TransportVars,
            Cell, Edge, Vertex
 
     # Operators
@@ -45,7 +46,9 @@ module UnstructuredOceans
     include("ocn/Tendencies/TendencyVars.jl")
     include("ocn/Tendencies/normalVelocity/normalVelocity.jl")
     include("ocn/Tendencies/layerThickness/layerThickness.jl")
+    include("ocn/Tendencies/tracers/tracers.jl")
 
+    include("forward/prescribed_velocity.jl")
     include("forward/init.jl")
     include("forward/physics_options.jl")
     include("forward/time_integration.jl")
@@ -57,4 +60,5 @@ module UnstructuredOceans
     using .MPASMesh
     using .NormalVelocity
     using .LayerThickness
+    using .TracerTendency
 end
