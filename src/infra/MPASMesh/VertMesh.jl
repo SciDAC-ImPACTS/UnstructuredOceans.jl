@@ -114,23 +114,30 @@ function ActiveLevels{Vertex}(mesh, maxLevelCell; backend=KA.CPU())
     return ActiveLevels(Adapt.adapt(backend, Top), Adapt.adapt(backend, Bot))
 end
 
-function VerticalMesh(mesh_fp, mesh; backend=KA.CPU())
+function VerticalMesh(mesh_fp, mesh; backend=KA.CPU(), partial_cells=_ -> false)
     
-    ds = NCDataset(mesh_fp, "r")
+    ds = open_model_dataset(mesh_fp)
     
     # if uppercase(ds.attrib["is_periodic"]) != "YES"
     #     @warn "Non-periodic mesh detected; solid-wall boundary conditions assumed."
     # end
     
     nVertLevels = ds.dim["nVertLevels"]
-    minLevelCell = ds["minLevelCell"][:]
-    maxLevelCell = ds["maxLevelCell"][:]
-    restingThickness = ds["restingThickness"][:,:,1]
+    nCells = ds.dim["nCells"]
+    # Omega VertCoord::setStreamArrays: a file without MinLayerCell (e.g. the
+    # Polaris realistic_global QU240 input) uses the top layer, and one without
+    # MaxLayerCell the bottom layer (1-based here, as the files store them)
+    minLevelCell = haskey(ds, "minLevelCell") ? ds["minLevelCell"][:] : ones(Int32, nCells)
+    maxLevelCell = haskey(ds, "maxLevelCell") ? ds["maxLevelCell"][:] :
+                   fill(Int32(nVertLevels), nCells)
+    restingThickness = read_first_time(ds["restingThickness"], 2)
 
     # check that the vertical mesh is stacked. Partial-cell / variable-column
     # masking (variable maxLevelCell) is deferred to a later phase; until then a
     # non-stacked mesh would be silently mis-simulated, so fail loudly instead.
-    if !all(maxLevelCell .== nVertLevels)
+    # (`partial_cells(nVertLevels)` is true for the Omega multilayer dynamics,
+    # which use per-column layer ranges throughout)
+    if !all(maxLevelCell .== nVertLevels) && !partial_cells(nVertLevels)
         error("""(VerticalMesh initialization)
               Vertical mesh is not stacked: maxLevelCell is not uniformly \
               nVertLevels = $nVertLevels (found range \

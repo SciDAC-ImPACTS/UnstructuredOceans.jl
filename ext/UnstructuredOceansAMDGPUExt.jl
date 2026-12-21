@@ -5,7 +5,7 @@ using AMDGPU
 using AMDGPU: ROCArray, ROCDeviceArray, ROCBackend
 using GPUArraysCore: allowscalar
 import UnstructuredOceans: GPU, CPU, architecture, array_type, on_architecture, device!,
-             set_ad_device_heap!
+             set_ad_device_heap!, AD_DEVICE_HEAP_BYTES
 
 function __init__()
     if AMDGPU.has_rocm_gpu()
@@ -50,9 +50,15 @@ function _set_amdgpu_heap!(bytes::Integer)
     return AMDGPU.HIP.heap_size()
 end
 
-UnstructuredOceans.set_ad_device_heap!(::AMDGPUGPU; bytes::Integer = 512 * 1024 * 1024) =
+UnstructuredOceans.set_ad_device_heap!(::AMDGPUGPU; bytes::Integer = AD_DEVICE_HEAP_BYTES) =
     _set_amdgpu_heap!(bytes)
-UnstructuredOceans.set_ad_device_heap!(::ROCBackend; bytes::Integer = 512 * 1024 * 1024) =
+UnstructuredOceans.set_ad_device_heap!(::ROCBackend; bytes::Integer = AD_DEVICE_HEAP_BYTES) =
     _set_amdgpu_heap!(bytes)
+UnstructuredOceans.ad_device_heap(::Union{AMDGPUGPU, ROCBackend}) = Int(AMDGPU.HIP.heap_size())
+
+# In device code, the C library pow of the CPU kernels (CLibm.libm_pow) is the
+# device library's pow (the CPU-only C call cannot run on the device).
+Base.Experimental.@overlay AMDGPU.method_table UnstructuredOceans.CLibm.libm_pow(
+    x::Float64, y::Float64) = x^y
 
 end # module UnstructuredOceansAMDGPUExt

@@ -42,6 +42,45 @@ julia --project=examples src/driver/mpas_ocean.jl examples/barotropic_gyre/10km/
 - **Differentiable** — forward- and checkpointed reverse-mode gradients via
   Enzyme.jl and Checkpointing.jl, validated against finite differences.
 
+## Omega and Polaris configurations
+
+The model also runs the configurations of
+[Omega](https://github.com/E3SM-Project/Omega), E3SM's C++/Kokkos ocean model,
+as set up by E3SM's test system [Polaris](https://github.com/E3SM-Project/polaris).
+It reads Omega's `omega.yml` and input files and writes Omega-named output, so
+Polaris can run it through a stand-in `omega.exe` and apply its own analysis.
+Validation details and every number below: [docs/src/validation.md](docs/src/validation.md).
+
+- **Coverage.** All 56 Omega-supported Polaris tasks: shallow water
+  (manufactured solution, geostrophic, barotropic gyre), tracer transport
+  (merry-go-round, cosine bell, sphere transport), single columns, pressure
+  gradient, barotropic and baroclinic channels, seamount, overflow, KPP and
+  surface-forcing columns, mixed-layer eddies, and the realistic global
+  QU240 / u-oi240 oceans. Steppers: Forward-Backward, RK4 and split-explicit
+  (single-layer and multilayer) and unsplit RK2 (single-layer). The Polaris suite, analysis
+  steps included, passes with the Julia model.
+- **Agreement with Omega** (develop `0e560b5d30`). On the CPU the Julia model is
+  bitwise identical to Omega in 40 of the 56 tasks and within 2e-9 in all 56;
+  the rest use the legacy single-layer and prescribed-velocity code paths.
+- **GPU.** Every configuration runs on one NVIDIA GPU from the same source
+  (CUDA.jl). On an A100, single-layer cases run 2–25× faster per step than
+  Omega's own GPU build; the 3-D kernels are restructured for the GPU
+  (QU240, 60 levels, RK4: 14.2 ms/step; Omega on the A100: 11.9 ms/step).
+- **Gradients.** Whole-run reverse mode (Revolve checkpointing) and forward mode
+  for all steppers, with respect to the initial state and the model parameters
+  (viscosity, wind stress, vertical mixing, KPP, drag, surface fluxes, EOS),
+  on the CPU and the GPU. Checked with Taylor, forward/reverse dot and
+  CPU-vs-GPU tests. A whole-run GPU adjoint of the overflow (16 steps) or QU240
+  (3 split-explicit steps) takes 1.4 s and 1.2 s after compilation
+  (the first call compiles for about 23 and 65 minutes; about 12 and 17 minutes
+  with the follow-up PR #29).
+  `Advection: FCTDerivative: Band` gives flux-limited tracer gradients that agree
+  between CPU and GPU (3e-9 on overflow), with GPU forward/reverse dot tests at
+  1e-14. A KPP parameter calibration and QU240 sensitivity maps are in the
+  follow-up PR #30.
+- **Not included.** MPI decomposition (one node or one GPU per run), tracer
+  del2/del4 diffusion, frazil ice (separate branch).
+
 ## Acknowledgement
 This material is based upon work supported by the the U.S. Department of Energy, Office of Science, Office of Advanced Scientific Computing Research Applied Mathematics and SciDAC programs, and Office of Biological and Environmental Research SciDAC program under Contract No. DE-AC02-06CH11357. 
 Additional support was provided through NSF Cyberinfrastructure for Sustained Scientific Innovation (CSSI) award numbers: 2104068, 2103942 (DJ4Earth).

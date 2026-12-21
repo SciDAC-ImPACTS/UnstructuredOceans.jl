@@ -127,11 +127,17 @@ function config_read(filepath::AbstractString)
     end
     
     # load YAML file as a dictionary
-    config = YAML.load_file(filepath)
+    config = YAML.load_file(filepath; dicttype=dict_type)
 
-    # Extract the "streams"/"namelist" dicts from the global YAML dict
-    streams = pop!(config["omega"], "streams")
-    namelist = pop!(config, "omega")
+    if is_omega_config(config)
+        # an Omega yaml (e.g. omega.yml written by Polaris): translate it onto
+        # the internal sections (see OmegaConfig.jl)
+        namelist, streams = omega_to_internal(config)
+    else
+        # Extract the "streams"/"namelist" dicts from the global YAML dict
+        streams = pop!(config["omega"], "streams")
+        namelist = pop!(config, "omega")
+    end
 
     # Traverse the namelist/streams dicts and parse the timestamps/timeintervals
     streams  = parse_Datetimes(streams)
@@ -171,6 +177,7 @@ const timestamp_pat = r"^(?:
                     (\d\d):              (?# hour)
                     (\d\d):              (?# minute)
                     (\d\d)               (?# second)
+                    (?:\.\d+)?           (?# optional fractional seconds, e.g. Omega's .000)
                     $"x 
 
 function index_to_period(captures)
@@ -188,6 +195,16 @@ function index_to_period(captures)
 end
 
 function datetime_from_string(string::String)
+
+    # Omega/Polaris write fractional seconds (e.g. TimeStep 0000_00:00:37.500):
+    # parse the integer part, then add the fraction as milliseconds
+    frac = match(r"\.(\d+)$", string)
+    if frac !== nothing
+        ms = round(Int, parse(Float64, "0." * frac[1]) * 1000)
+        whole = datetime_from_string(String(string[1:frac.offset-1]))
+        ms == 0 && return whole
+        return whole isa Dates.Period ? Millisecond(whole) + Millisecond(ms) : whole + Millisecond(ms)
+    end
 
     mat = match(timestamp_pat, string)
 

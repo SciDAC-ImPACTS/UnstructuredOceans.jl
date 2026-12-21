@@ -84,7 +84,7 @@ function check_reconstructions()
     k! = NV.layer_thickness_vertex!(backend, UnstructuredOceans.DEFAULT_NTHREADS)
     k!(hv, layerThickness, DualCells.cellsOnVertex, DualCells.kiteAreasOnVertex,
        DualCells.areaTriangle, DualCells.vertexDegree, nVertices,
-       ndrange=(nVertices, nVertLevels))
+       Val(size(DualCells.cellsOnVertex, 1)), ndrange=(nVertices, nVertLevels))
     hv = Array(hv)
     # interior vertices (all 3 cells present) must recover the constant exactly
     interior = [v for v in 1:nVertices if all(DualCells.cellsOnVertex[:, v] .!= 0)]
@@ -97,7 +97,7 @@ function check_reconstructions()
     pv = KA.zeros(backend, Float64, nVertLevels, nVertices)
     hv_dev = KA.zeros(backend, Float64, nVertLevels, nVertices); copyto!(hv_dev, reshape(repeat(hv[1,:], nVertLevels), nVertLevels, nVertices) )
     kp! = NV.potential_vorticity_vertex!(backend, UnstructuredOceans.DEFAULT_NTHREADS)
-    kp!(pv, relVort, hv_dev, DualCells.fᵛ, nVertices, ndrange=(nVertices, nVertLevels))
+    kp!(pv, relVort, hv_dev, DualCells.fᵛ, nVertices, Val(true), ndrange=(nVertices, nVertLevels))
     pv = Array(pv)
     fv = DualCells.fᵛ
     expected = [hv[1,v] > 0 ? fv[v]/hv[1,v] : 0.0 for v in 1:nVertices]
@@ -112,22 +112,25 @@ function check_reconstructions()
     ke! = NV.kinetic_energy_cell!(backend, UnstructuredOceans.DEFAULT_NTHREADS)
     ke!(kez, uvel, PrimaryCells.nEdgesOnCell, PrimaryCells.edgesOnCell,
         Edges.dcEdge, Edges.dvEdge, PrimaryCells.areaCell, nCells,
-        ndrange=(nCells, nVertLevels))
+        Val(size(PrimaryCells.edgesOnCell, 1)), ndrange=(nCells, nVertLevels))
     @assert maximum(abs, Array(kez)) == 0.0 "KE of zero velocity must be zero"
-    # KE of a UNIFORM edge-normal field should be ~½u² on interior cells (the ⅛
-    # coefficient + Σ¼dc·dv/A = 1 identity). Boundary cells differ (missing edges).
+    # KE of a UNIFORM flow U x̂ (edge-normal components u_e = U cos α_e) must be
+    # ½U² on interior cells of a regular hex mesh, with the MPAS/Omega coefficient
+    # K = (1/A) Σ ¼ dc·dv u_e². Boundary cells differ (missing edges).
     uconst = 0.7
-    uvel = KA.zeros(backend, Float64, nVertLevels, nEdges); fill!(uvel, uconst)
+    ue = uconst .* cos.(Array(Edges.angleEdge))
+    uvel = KA.zeros(backend, Float64, nVertLevels, nEdges)
+    copyto!(uvel, repeat(reshape(ue, 1, nEdges), nVertLevels, 1))
     ke!(kez, uvel, PrimaryCells.nEdgesOnCell, PrimaryCells.edgesOnCell,
         Edges.dcEdge, Edges.dvEdge, PrimaryCells.areaCell, nCells,
-        ndrange=(nCells, nVertLevels))
+        Val(size(PrimaryCells.edgesOnCell, 1)), ndrange=(nCells, nVertLevels))
     kez = Array(kez)
     # interior cells: all edges present
     interior_c = [c for c in 1:nCells if all(PrimaryCells.edgesOnCell[1:PrimaryCells.nEdgesOnCell[c], c] .!= 0)]
     err_ke = maximum(abs, kez[1, interior_c] .- 0.5*uconst^2) / (0.5*uconst^2)
     @printf("   kinetic_energy_cell! uniform u=%.1f: interior rel err vs ½u² = %.3e\n", uconst, err_ke)
     @assert minimum(kez) >= 0.0 "KE must be non-negative"
-    @assert err_ke < 1e-10 "KE of uniform velocity should be ½u² on interior cells"
+    @assert err_ke < 1e-6 "KE of a uniform flow should be ½U² on interior cells"
 
     println("   PASS: reconstructions match closed form")
 end

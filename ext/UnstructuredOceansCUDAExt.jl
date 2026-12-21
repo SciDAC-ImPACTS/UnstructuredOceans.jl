@@ -5,7 +5,7 @@ using CUDA
 using CUDA: CuArray, CuDeviceArray, CUDABackend
 using GPUArraysCore: allowscalar
 import UnstructuredOceans: GPU, CPU, architecture, array_type, on_architecture, device!,
-             set_ad_device_heap!
+             set_ad_device_heap!, AD_DEVICE_HEAP_BYTES
 
 # CUDACore owns the context-limit API (`limit!` / `CU_LIMIT_MALLOC_HEAP_SIZE`)
 # and is reached without a direct dependency via the module that defines `limit!`.
@@ -52,9 +52,16 @@ function _set_cuda_heap!(bytes::Integer)
     return _CUDACore.limit(_CUDACore.CU_LIMIT_MALLOC_HEAP_SIZE)
 end
 
-UnstructuredOceans.set_ad_device_heap!(::CUDAGPU; bytes::Integer = 512 * 1024 * 1024) =
+UnstructuredOceans.set_ad_device_heap!(::CUDAGPU; bytes::Integer = AD_DEVICE_HEAP_BYTES) =
     _set_cuda_heap!(bytes)
-UnstructuredOceans.set_ad_device_heap!(::CUDABackend; bytes::Integer = 512 * 1024 * 1024) =
+UnstructuredOceans.set_ad_device_heap!(::CUDABackend; bytes::Integer = AD_DEVICE_HEAP_BYTES) =
     _set_cuda_heap!(bytes)
+UnstructuredOceans.ad_device_heap(::Union{CUDAGPU, CUDABackend}) =
+    Int(_CUDACore.limit(_CUDACore.CU_LIMIT_MALLOC_HEAP_SIZE))
+
+# In device code, the C library pow of the CPU kernels (CLibm.libm_pow) is CUDA's
+# pow (`__nv_pow`), as Kokkos::pow in Omega's GPU build.
+Base.Experimental.@overlay _CUDACore.method_table UnstructuredOceans.CLibm.libm_pow(
+    x::Float64, y::Float64) = x^y
 
 end # module UnstructuredOceansCUDAExt

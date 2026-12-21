@@ -13,14 +13,15 @@ function forcing_tendency!(Tend::TendencyVars,
                            Diag::DiagnosticVars,
                            Mesh::Mesh,
                            ::Type{WindForcing};
-                           nthreads=DEFAULT_NTHREADS)
+                           controls=nothing,
+                           nthreads=DEFAULT_NTHREADS, kwargs...)
     backend = KA.get_backend(Tend.tendNormalVelocity)
 
     @unpack HorzMesh = Mesh
     @unpack Edges = HorzMesh
 
     @unpack nEdges, boundaryEdge = Edges
-    windStressEdge = Mesh.Forcing.windStressEdge
+    windStressEdge = control_array(controls, Val(:windStress), Mesh.Forcing.windStressEdge)
     @unpack layerThicknessEdge = Diag
     @unpack tendNormalVelocity = Tend
 

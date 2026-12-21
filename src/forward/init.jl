@@ -47,7 +47,7 @@ function ocn_init(Config_filepath; backend=KA.CPU())
     # instead should happen within the `ocn_run` method, prior to entering 
     # the first time integration loop to ensure values are initialized 
     Diag = DiagnosticVars(Mesh; backend=backend)
-    Tend = TendencyVars(Mesh; backend=backend)
+    Tend = TendencyVars(Mesh; backend=backend, nTracers=size(Prog.tracers[end], 1))
 
     return Setup, Diag, Tend, Prog
 end 
@@ -62,6 +62,15 @@ use as an Enzyme differential argument (`Duplicated`).
 The returned `d_Prog` has the same shape as `Prog` with all fields set to zero,
 ready to be seeded by, or to receive, sensitivities during automatic
 differentiation. See the [Automatic differentiation](@ref) guide.
+
+    ocn_init_shadows(model::OceanModel) -> d_model
+
+(With Enzyme loaded.) A zero shadow of a whole [`OceanModel`](@ref), shallow-water
+or Omega multilayer: separate zero arrays for `Prog`, `Diag`, `Tend`, `dt`,
+`simTime`, `viscDel2` and every array of `physics` (the multilayer carry-over
+state, parameters and scratch), with the mesh aliased (inactive). Use it as
+the `d_model` of [`ocn_run_loop_checkpointed!`](@ref) and of forward mode
+(`ocn_run_loop_fwd!(model, d_model, nsteps)`).
 """
 function ocn_init_shadows(Prog, Diag, Tend; backend=KA.CPU())
 
@@ -116,8 +125,27 @@ function ocn_setup_mesh(Config::GlobalConfig; backend=KA.CPU())
         end
     end
 
-    h_mesh = read_horz_mesh(mesh_fp; backend=backend, momentumDel2=momentumDel2)
-    v_mesh = VerticalMesh(mesh_fp, h_mesh; backend=backend)
+    # biharmonic (del4) viscosity and its divergence factor; 0 = inactive
+    momentumDel4, del4DivFactor = 0.0, 1.0
+    if config_has(Config.namelist, "hmix_del4")
+        d4 = config_get(Config.namelist, "hmix_del4")
+        if config_get(d4, "config_use_mom_del4", false)
+            momentumDel4  = Float64(config_get(d4, "config_mom_del4"))
+            del4DivFactor = Float64(config_get(d4, "config_mom_del4_div_factor", 1.0))
+        end
+    end
+
+    # Omega computes the Coriolis parameter from latitude on spherical meshes
+    h_mesh = read_horz_mesh(mesh_fp; backend=backend, momentumDel2=momentumDel2,
+                            sphere_coriolis=config_has(Config.namelist, "omega"),
+                            momentumDel4=momentumDel4, del4DivFactor=del4DivFactor)
+    # vertical coordinate: Omega reads it from its own stream (InitialVertCoord)
+    vert_fp = config_has(Config.streams, "vert_coord") ?
+        config_get(config_get(Config.streams, "vert_coord"), "filename_template") : mesh_fp
+    # columns with different numbers of active layers are allowed only for the
+    # Omega multilayer dynamics, whose kernels use per-column layer ranges
+    v_mesh = VerticalMesh(vert_fp, h_mesh; backend=backend,
+                          partial_cells=n -> omega_layered_config(Config, n))
 
     # wind-stress forcing gate: config_use_bulk_wind_stress in the forcing section
     # (default on for backwards compatibility with configs that omit it).
@@ -134,11 +162,55 @@ function ocn_setup_mesh(Config::GlobalConfig; backend=KA.CPU())
         forcingStream = config_get(Config.streams, "forcing")
         forcing_fp = config_get(forcingStream, "filename_template", mesh_fp)
     end
+    manufactured = omega_manufactured_params(Config, v_mesh, consts.gravity)
+    # Omega interpolates surface stress to edges with SfcStress.InterpType
+    # (default "Isotropic"); MPAS-style configs keep the two-cell mean
+    interp = :anisotropic
+    if config_has(Config.namelist, "omega")
+        sfc = get(Config.namelist.dict["omega"], "SfcStress", Dict())
+        lowercase(string(get(sfc, "InterpType", "Isotropic"))) == "isotropic" && (interp = :isotropic)
+    end
     forcing = UnstructuredOceans.MPASMesh.build_forcing(h_mesh, forcing_fp;
                                           rho=density, use_wind_stress=use_wind_stress,
+                                          manufactured=manufactured, interp=interp,
                                           backend=backend)
 
-    return Mesh(h_mesh, v_mesh, constants, forcing)
+    transport = ocn_setup_transport(Config, mesh_fp, vert_fp, h_mesh, v_mesh; backend=backend)
+
+    return Mesh(h_mesh, v_mesh, constants, forcing, transport)
+end
+
+"""
+    ocn_setup_transport(Config, mesh_fp, vert_fp, h_mesh, v_mesh; backend) -> TransportVars or nothing
+
+Build the tracer-transport mesh data when the Omega config advects tracers or
+prescribes an analytic velocity: the high-order advection coefficients, the
+`VertCoordMovementWeights` (from the vertical-coordinate file; all ones when
+absent or invalid, as in Omega `VertCoord`), and the edge latitude/longitude.
+"""
+function ocn_setup_transport(Config, mesh_fp, vert_fp, h_mesh, v_mesh; backend=KA.CPU())
+    opts = omega_transport_options(Config, v_mesh.nVertLevels)
+    opts === nothing && return nothing
+    md = MPASMesh.open_model_dataset(mesh_fp)
+    on_sphere = lowercase(strip(string(MPASMesh.global_attrib(md, ("on_a_sphere", "OnSphere"), "NO")))) in ("yes", "true")
+    nE = h_mesh.Edges.nEdges
+    lat = haskey(md, "latEdge") ? Array{Float64}(md["latEdge"][:]) : zeros(nE)
+    lon = haskey(md, "lonEdge") ? Array{Float64}(md["lonEdge"][:]) : zeros(nE)
+    close(md)
+    nV = v_mesh.nVertLevels
+    w = ones(nV)
+    vd = MPASMesh.open_model_dataset(vert_fp)
+    if haskey(vd, "vertCoordMovementWeights") || haskey(vd, "VertCoordMovementWeights")
+        key = haskey(vd, "vertCoordMovementWeights") ? "vertCoordMovementWeights" : "VertCoordMovementWeights"
+        wr = vec(Array{Float64}(MPASMesh.read_first_time(vd[key], 1)))
+        (length(wr) == nV && sum(wr) >= 0 && any(!=(0), wr)) && (w = wr)
+    end
+    close(vd)
+    host_h = Adapt.adapt(Array, h_mesh)
+    host_v = Adapt.adapt(Array, v_mesh)
+    return TransportVars(host_h, host_v; order=opts.order, coef3rd=opts.coef3rd,
+                         vertCoef3rd=opts.coef3rd, on_sphere=on_sphere,
+                         movementWeights=w, latEdge=lat, lonEdge=lon, backend=backend)
 end
 
 function ocn_setup_clock(Config::GlobalConfig)
@@ -156,6 +228,8 @@ function ocn_setup_clock(Config::GlobalConfig)
     
     output_reference_time = config_get(outputConfig, "reference_time")
     output_interval = config_get(outputConfig, "output_interval")
+    # "none": no periodic output (only the initial and final records are written)
+    output_interval == "none" && (output_interval = Year(1_000_000))
 
     if run_duration != "none" 
         clock = mpas_create_clock(dt, start_time; runDuration=run_duration)

@@ -23,7 +23,11 @@ architecture
 array_type
 on_architecture
 set_ad_device_heap!
+ensure_ad_device_heap!
+ad_device_heap
+AD_DEVICE_HEAP_BYTES
 DEFAULT_NTHREADS
+UnstructuredOceans.control_array
 ```
 
 ## Mesh
@@ -101,6 +105,23 @@ ocn_run_loop_checkpointed!
 ocn_loss
 OceanModel
 ocn_step!
+AbstractLoss
+SshSquared
+WeightedSum
+Misfit
+RegionTracerContent
+TimeIntegrated
+ocn_loss!
+ocn_loss_value
+ocn_checkpoint_copy
+layered_params
+layered_carry
+layered_carry_paths
+layered_param_paths
+layered_static_paths
+ocn_build_model
+ocn_expose_controls
+ocn_controls
 ```
 
 ## Input / output

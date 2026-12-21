@@ -7,6 +7,16 @@ const KA=KernelAbstractions
 # define the supported PressureGradient types to dispatch on. 
 abstract type sshGradient <: PressureGradient end 
 
+# No pressure gradient in the velocity tendency. Used by the split-explicit stepper:
+# Omega adds the barotropic pressure gradient back with the opposite sign
+# (`BarotropicPressureGradOnEdge`), so for one constant-density layer the
+# baroclinic tendency has no pressure gradient and the barotropic subcycle
+# supplies -g∇η.
+abstract type noPressureGradient <: PressureGradient end
+
+pressure_gradient_tendency!(Tend, Prog, Diag, Mesh, ::Type{noPressureGradient};
+                            nthreads=DEFAULT_NTHREADS) = nothing
+
 function pressure_gradient_tendency!(Tend::TendencyVars,
                                      Prog::PrognosticVars,
                                      Diag::DiagnosticVars,

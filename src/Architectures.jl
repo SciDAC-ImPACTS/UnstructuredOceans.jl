@@ -18,6 +18,22 @@ no lanes sit idle.
 const DEFAULT_NTHREADS = 64
 
 """
+    control_array(controls, Val(name), default)
+
+The array a shallow-water tendency term reads for the parameter `name`:
+`controls[name]` if `controls` (the `controls` keyword of [`ocn_timestep`](@ref),
+a NamedTuple or `nothing`) has that key, otherwise `default` (the value stored on
+the mesh, e.g. `Mesh.HorzMesh.Edges.momentumDel4`). Mesh types are inactive for
+Enzyme, so a parameter is differentiable only through a separate array passed
+this way (see [`ocn_expose_controls`](@ref)); the values are the same, so the
+forward results do not change. Keys: `viscDel4` (`[ν₄, DivFactor]`), `windStress`
+(`windStressEdge`), `manufactured` (manufactured-solution constants).
+"""
+@inline control_array(::Nothing, ::Val, default) = default
+@inline control_array(c::NamedTuple, ::Val{K}, default) where {K} =
+    haskey(c, K) ? getfield(c, K) : default
+
+"""
     AbstractArchitecture
 
 Supertype for the compute architectures UnstructuredOceans runs on. Concrete subtypes are
@@ -78,10 +94,59 @@ the augmented-forward kernel faults with an illegal memory access. Call this
 once, after selecting the backend and before `autodiff`. No-op on CPU and on
 backends that don't need it; the CUDA implementation lives in `UnstructuredOceansCUDAExt`.
 
+The default, [`AD_DEVICE_HEAP_BYTES`](@ref) (4 GiB), is what the GPU adjoint tests
+need; the kernels take no `@Const` arguments (see `UnstructuredOceansEnzymeExt`), so
+the tape holds every value a kernel read and is larger than it would be with `@Const`.
+CUDA only lets the heap grow before the first kernel that uses `malloc` is loaded,
+so call this before any reverse-mode `autodiff`. [`ocn_run_loop_checkpointed!`](@ref)
+calls [`ensure_ad_device_heap!`](@ref) itself.
+
 Returns the heap size in bytes that is in effect afterwards (or `nothing`).
 """
-set_ad_device_heap!(arch; bytes::Integer = 512 * 1024 * 1024) = nothing
+set_ad_device_heap!(arch; bytes::Integer = AD_DEVICE_HEAP_BYTES) = nothing
 set_ad_device_heap!(::CPU; bytes::Integer = 0) = nothing
+
+"""
+    AD_DEVICE_HEAP_BYTES
+
+Default size (4 GiB) of the GPU in-kernel `malloc` heap for reverse-mode AD; see
+[`set_ad_device_heap!`](@ref).
+"""
+const AD_DEVICE_HEAP_BYTES = 4 * 1024^3
+
+"""
+    ad_device_heap(arch) -> Int or nothing
+
+Current size in bytes of the device in-kernel `malloc` heap, or `nothing` on CPU and
+on backends without one.
+"""
+ad_device_heap(arch) = nothing
+
+"""
+    ensure_ad_device_heap!(arch; bytes = AD_DEVICE_HEAP_BYTES)
+
+Raise the device in-kernel `malloc` heap to at least `bytes` (never shrink it). Called
+by the reverse-mode entry points, so a caller that did not call
+[`set_ad_device_heap!`](@ref) still gets a heap large enough for the tests' tapes; a
+caller that set a larger heap keeps it. If the heap can no longer grow (a kernel that
+uses `malloc` was already loaded), warns and keeps the current size: then call
+[`set_ad_device_heap!`](@ref) at the start of the program. No-op on CPU.
+"""
+function ensure_ad_device_heap!(arch; bytes::Integer = AD_DEVICE_HEAP_BYTES)
+    cur = ad_device_heap(arch)
+    (cur === nothing || cur >= bytes) && return cur
+    new = try
+        set_ad_device_heap!(arch; bytes)
+    catch err
+        @warn "could not raise the device malloc heap for reverse-mode AD; call " *
+              "set_ad_device_heap!(arch; bytes) before any kernel runs" cur bytes err
+        return cur
+    end
+    (new === nothing || new < bytes) &&
+        @warn "device malloc heap for reverse-mode AD is smaller than requested; call " *
+              "set_ad_device_heap!(arch; bytes) before any kernel runs" new bytes
+    return new
+end
 
 synchronize(::CPU) = KA.synchronize(KA.CPU())
 synchronize(a::AbstractArchitecture) = KA.synchronize(a.device)

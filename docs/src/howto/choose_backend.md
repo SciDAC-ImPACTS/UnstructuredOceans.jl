@@ -71,7 +71,10 @@ memory access. Raise it once, after selecting the backend and before
 differentiating, with [`set_ad_device_heap!`](@ref):
 
 ```julia
-set_ad_device_heap!(arch)       # no-op on CPU; enlarges the CUDA device heap
+set_ad_device_heap!(arch)       # no-op on CPU; enlarges the CUDA device heap (4 GiB)
 ```
+
+[`ocn_run_loop_checkpointed!`](@ref) does this itself if the heap is smaller, as long as
+no kernel that uses `malloc` has been loaded yet.
 
 See [Automatic differentiation](@ref) for the full AD workflow.

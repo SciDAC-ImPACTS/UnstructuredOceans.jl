@@ -5,14 +5,27 @@ using KernelAbstractions
 const _SSH_MAX  = 1e4   # [m]   — unreachable by any physical barotropic gyre
 const _VEL_MAX  = 1e3   # [m/s] — well above any ocean speed
 
-function _check_diverged(Prog, step, sim_time)
+# smallest layer thickness over the active layers: the Omega multilayer
+# dynamics keep zero thickness in the layers below the sea floor (partial
+# columns), which are not a sign of divergence
+_min_active_thickness(h, ::Nothing) = minimum(h)
+function _min_active_thickness(h, layered)
+    hh = Array(h); lo = Array(layered.a.minLC); hi = Array(layered.a.maxLC)
+    m = Inf
+    for c in axes(hh, 2), k in lo[c]:hi[c]
+        m = min(m, hh[k, c])
+    end
+    return m
+end
+
+function _check_diverged(Prog, step, sim_time; layered=nothing)
     ssh  = Prog.ssh[end]
     vel  = Prog.normalVelocity[end]
     h    = Prog.layerThickness[end]
 
     max_ssh = maximum(abs, ssh)
     max_vel = maximum(abs, vel)
-    min_h   = minimum(h)
+    min_h   = _min_active_thickness(h, layered)
 
     diverged = false
     if any(isnan, ssh) || any(isnan, vel)
@@ -69,10 +82,12 @@ Keyword arguments:
 Returns `nothing`; `Prog` holds the final state on return.
 """
 function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simulationAlarm, outputAlarm;
-                      print_interval=500, output_ds=nothing)
+                      print_interval=500, output_ds=nothing, physics=(;), simTime=nothing,
+                      restart=nothing, histories=())
     Mesh = Setup.mesh
 
-    total_ms    = Dates.value(Millisecond(simulationAlarm.ringTime - clock.startTime))
+    # (after a restart the clock starts at the restart time)
+    total_ms    = Dates.value(Millisecond(simulationAlarm.ringTime - clock.currTime))
     dt_ms       = Dates.value(Millisecond(clock.timeStep))
     total_steps = total_ms ÷ dt_ms
     step        = 0
@@ -87,11 +102,11 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
 
     # frame 1 is the initial state written by io_initialize; next frame starts at 2
     frame        = 1
-    last_written = clock.startTime
+    last_written = clock.currTime
 
     while !is_ringing(simulationAlarm)
         advance!(clock)
-        ocn_timestep(timestep, Prog, Diag, Tend, Mesh, integrator)
+        ocn_timestep(timestep, Prog, Diag, Tend, Mesh, integrator; physics..., simTime=simTime)
         step += 1
 
         if step % print_interval == 0
@@ -101,7 +116,8 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
             pct      = 100.0 * step / total_steps
             sim_time = Dates.format(clock.currTime, "yyyy-mm-dd HH:MM:SS")
 
-            diverged, max_ssh, max_vel = _check_diverged(Prog, step, sim_time)
+            diverged, max_ssh, max_vel = _check_diverged(Prog, step, sim_time;
+                                                         layered=get(physics, :layered, nothing))
             diverged && break
 
             @printf("  step %8d / %d  (%5.1f%%)  sim=%-20s  wall=%5.0fs  %7.1f steps/s  ETA %6.0fs  |ssh|=%8.2e  |vel|=%8.2e\n",
@@ -112,18 +128,31 @@ function ocn_run_loop(timestep, Prog, Diag, Tend, Setup, integrator, clock, simu
         if is_ringing(outputAlarm)
             if output_ds !== nothing
                 frame += 1
-                io_write_timestep(output_ds, Setup, Prog, frame)
+                io_write_timestep(output_ds, Setup, Prog, frame;
+                                  layered=get(physics, :layered, nothing))
                 last_written = clock.currTime
             end
             reset!(outputAlarm)
         end
+        # Omega IOStream::writeAll: other history streams, and the RestartWrite
+        # stream (infra/Restart.jl)
+        for h in histories
+            history_maybe_write!(h, Setup, Prog; layered=get(physics, :layered, nothing))
+        end
+        restart === nothing || restart_maybe_write!(restart, Setup, Prog;
+                                                    layered=get(physics, :layered, nothing))
     end
 
     # Capture the final state if it wasn't already written at a checkpoint
     if output_ds !== nothing && clock.currTime != last_written
         frame += 1
-        io_write_timestep(output_ds, Setup, Prog, frame)
+        io_write_timestep(output_ds, Setup, Prog, frame;
+                                  layered=get(physics, :layered, nothing))
     end
+
+    restart === nothing || restart_maybe_write!(restart, Setup, Prog;
+                                                layered=get(physics, :layered, nothing), final=true)
+    foreach(history_finalize!, histories)
 
     elapsed = time() - t_start
     @printf("  Done: %d steps in %.1fs (%.1f steps/s)\n", step, elapsed, step / elapsed)
@@ -152,9 +181,17 @@ function ocn_run_loop(sumGPU, timestep, Prog, Diag, Tend, Mesh, integrator, cloc
     return nothing
 end
 
+# Single work-item sum (the summation order is part of the loss's bitwise definition). The
+# running sum is kept in a register and stored once: no store inside the loop, so Enzyme's
+# reverse kernel needs no per-iteration cache (a device-malloc'd tape on GPUs). Same
+# additions in the same order as accumulating into sumGPU[1].
 @kernel function sum_array(sumGPU, array, arrayLength)
-    @inbounds for j = 1:arrayLength
-        sumGPU[1] = sumGPU[1] + array[j]*array[j]
+    @inbounds begin
+        s = sumGPU[1]
+        for j = 1:arrayLength
+            s = s + array[j]*array[j]
+        end
+        sumGPU[1] = s
     end
 end
 
@@ -181,7 +218,8 @@ function ocn_run_loop_fwd!(viscDel2, timestep, Prog, Diag, Tend, Mesh, integrato
 end
 
 """
-    OceanModel{TS<:timeStepper}(Prog, Diag, Tend, Mesh, dt; viscDel2=nothing)
+    OceanModel{TS<:timeStepper}(Prog, Diag, Tend, Mesh, dt;
+                                viscDel2=nothing, simTime=nothing, physics=(;))
 
 All state advanced by the forward model, bundled into a single mutable struct so
 it can be checkpointed by [Checkpointing.jl](https://github.com/Argonne-National-Laboratory/Checkpointing.jl).
@@ -189,27 +227,43 @@ it can be checkpointed by [Checkpointing.jl](https://github.com/Argonne-National
 The time integrator is carried as the type parameter `TS` (e.g.
 `OceanModel(RungeKutta4, Prog, Diag, Tend, Mesh, dt)`) so [`ocn_step!`](@ref) can
 dispatch on it without storing a runtime field. `dt` is the step size as a
-length-1 device array. `viscDel2` is an optional Laplacian viscosity (a length-1
-device array) passed to every step; `nothing` (the default) uses the mesh value
-`Mesh.HorzMesh.Edges.momentumDel2`. Giving the model and its shadow distinct
-`viscDel2` arrays makes [`ocn_run_loop_checkpointed!`](@ref) accumulate
-``\\partial J/\\partial \\nu_2`` into the shadow's array. Used as the evolving unit of
-state in the checkpointed reverse-mode adjoint; see
+length-1 device array. Keywords:
+- `viscDel2`: an optional Laplacian viscosity (a length-1 device array) passed to
+  every step; `nothing` (the default) uses the mesh value
+  `Mesh.HorzMesh.Edges.momentumDel2`. Giving the model and its shadow distinct
+  `viscDel2` arrays makes [`ocn_run_loop_checkpointed!`](@ref) accumulate
+  ``\\partial J/\\partial \\nu_2`` into the shadow's array.
+- `simTime`: a length-1 device array with the simulation time, needed by
+  time-dependent forcing (e.g. the manufactured solution); it is part of the
+  checkpointed state so recomputed steps see the right forcing time.
+- `physics`: the NamedTuple from [`ocn_physics`](@ref) (default: the historical
+  MPAS physics). It holds compile-time choices, plus (shallow-water path) an
+  optional `controls` NamedTuple of parameter arrays made differentiable by
+  [`ocn_expose_controls`](@ref); the viscosity is the `viscDel2` field, never a
+  `physics` entry.
+
+Used as the evolving unit of state in the checkpointed reverse-mode adjoint; see
 [`ocn_run_loop_checkpointed!`](@ref).
 """
-mutable struct OceanModel{TS<:timeStepper, P, D, T, M, V, VD}
+mutable struct OceanModel{TS<:timeStepper, P, D, T, M, V, VD, ST, PH}
     Prog::P
     Diag::D
     Tend::T
     Mesh::M
     dt::V
     viscDel2::VD    # length-1 device array, or `nothing` for the mesh viscosity
+    simTime::ST     # length-1 device array (checkpointed state) or `nothing`
+    physics::PH     # keyword physics from `ocn_physics` (compile-time choices)
 end
 
 function OceanModel(::Type{TS}, Prog, Diag, Tend, Mesh, dt;
-                    viscDel2=nothing) where {TS<:timeStepper}
+                    viscDel2=nothing, simTime=nothing,
+                    physics=(;)) where {TS<:timeStepper}
+    haskey(physics, :viscDel2) && throw(ArgumentError(
+        "pass the viscosity as OceanModel(...; viscDel2=ν), not inside `physics`"))
     OceanModel{TS, typeof(Prog), typeof(Diag), typeof(Tend), typeof(Mesh), typeof(dt),
-               typeof(viscDel2)}(Prog, Diag, Tend, Mesh, dt, viscDel2)
+               typeof(viscDel2), typeof(simTime), typeof(physics)}(
+        Prog, Diag, Tend, Mesh, dt, viscDel2, simTime, physics)
 end
 
 """
@@ -222,7 +276,7 @@ the unit the checkpointed adjoint differentiates one step at a time; returns
 """
 function ocn_step!(model::OceanModel{TS}) where {TS<:timeStepper}
     ocn_timestep(model.dt, model.Prog, model.Diag, model.Tend, model.Mesh, TS;
-                 viscDel2=model.viscDel2)
+                 model.physics..., viscDel2=model.viscDel2, simTime=model.simTime)
     return nothing
 end
 
@@ -244,12 +298,34 @@ sensitivity of `J` to the initial state. See the
 function ocn_loss end
 
 """
-    ocn_run_loop_checkpointed!(model::OceanModel, nsteps, scheme)
+    ocn_run_loop_checkpointed!(model::OceanModel, d_model::OceanModel, nsteps;
+                               loss=SshSquared(), d_loss=nothing, nsnaps=4,
+                               snapshot=:state, checkpointing=true,
+                               mode=Enzyme.Reverse, verbose=0) -> J
 
-Advance an [`OceanModel`](@ref) `nsteps` steps under a Checkpointing.jl `scheme`
-(Revolve), differentiating a single [`ocn_step!`](@ref) at a time so each Enzyme
-tape is freed before the next — bounding device-heap use during the reverse
-sweep.
+Advance `model` `nsteps` steps and accumulate the gradient of the scalar `loss`
+([`AbstractLoss`](@ref): [`SshSquared`](@ref), [`WeightedSum`](@ref),
+[`Misfit`](@ref), [`RegionTracerContent`](@ref), [`TimeIntegrated`](@ref))
+into the shadow `d_model`; returns the value of the loss.
+
+The loop runs under Checkpointing.jl's Revolve with `nsnaps` checkpoints,
+differentiating a single [`ocn_step!`](@ref) at a time so each Enzyme tape is
+freed before the next, which bounds device-heap use during the reverse sweep.
+`snapshot = :state` (default) stores in each checkpoint only the state a step
+needs ([`ocn_checkpoint_copy`](@ref): Prog, simTime and the multilayer
+carry-over arrays); `:full` stores a deep copy of the whole model.
+`checkpointing = false` differentiates the loop in one tape (no Revolve; for
+small cases and tests: the gradients are bitwise those of the checkpointed run).
+After the call the scratch arrays, `Diag` and `Tend` of `model` hold values
+of a recomputed step; `model.Prog` holds the final state.
+
+Controls: `d_model` must be a zeroed shadow from [`ocn_init_shadows`](@ref)`(model)`.
+On return `d_model.Prog` holds the gradient w.r.t. the initial state,
+`d_model.physics.layered` the gradient w.r.t. the multilayer carry-over state
+and parameters (see [`layered_params`](@ref)), `d_model.viscDel2` the gradient
+w.r.t. the viscosity if `model.viscDel2` is given. `d_loss` (default: a
+discarded zero shadow) receives the gradient w.r.t. the loss's own arrays
+(e.g. the reference of a [`Misfit`](@ref)).
 
 The viscosity is always differentiated through a separate array, never through
 the (inactive) mesh's `momentumDel2`, so the model's viscosity is unchanged by the
@@ -258,8 +334,10 @@ call. If `model` and `d_model` carry distinct `viscDel2` arrays (see
 otherwise a copy of the mesh viscosity with a discarded zero shadow is used.
 
 This is a function stub; the method is provided by the `UnstructuredOceansCheckpointingExt`
-extension (requires `Checkpointing` and `Enzyme` loaded alongside `UnstructuredOceans`). Before
-differentiating on a GPU, raise the in-kernel malloc heap with
-[`set_ad_device_heap!`](@ref). See the [Automatic differentiation](@ref) guide.
+extension (requires `Checkpointing` and `Enzyme` loaded alongside `UnstructuredOceans`). It
+raises the GPU in-kernel malloc heap to at least [`AD_DEVICE_HEAP_BYTES`](@ref) with
+[`ensure_ad_device_heap!`](@ref) before differentiating; for larger tapes call
+[`set_ad_device_heap!`](@ref) with more bytes at the start of the program. See the
+[Automatic differentiation](@ref) guide.
 """
 function ocn_run_loop_checkpointed! end
