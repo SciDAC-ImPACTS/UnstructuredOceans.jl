@@ -43,6 +43,12 @@ end
         include_isolated("ocn/omega_layered/test_layered.jl")
     end
 
+    # ... on planar meshes (Milestone 4): walls, partial bottom cells, the
+    # RungeKutta4 and Forward-Backward steppers, against real Omega output
+    @testset "Omega multilayer dynamics, planar" begin
+        include_isolated("ocn/omega_layered/test_planar.jl")
+    end
+
     if _has_gpu
         @testset "GPU Tests" begin
             include("ocn/test_GPU.jl")
@@ -55,6 +61,7 @@ end
             include_isolated("enzyme/test_Enzyme_split_explicit.jl")
             include_isolated("enzyme/test_Enzyme_tracers.jl")
             include_isolated("enzyme/test_Enzyme_omega_layered.jl")
+            include_isolated("enzyme/test_Enzyme_omega_planar.jl")
         end
     end
 end

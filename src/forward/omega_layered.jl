@@ -42,6 +42,7 @@
 using KernelAbstractions
 using .OmegaConstants: Gravity, RhoSw
 const OL_RHOG = RhoSw * Gravity          # Omega `constexpr Real RhoGravity = RhoSw * Gravity`
+const OL_FILL = 9.969209968386869e36     # Omega FillValueReal (NC_FILL_DOUBLE)
 
 """
     OmegaLayered{O}
@@ -66,15 +67,11 @@ struct OmegaLayered{O, A, E}
 end
 OmegaLayered(opts::NamedTuple, a, eos) = OmegaLayered{opts, typeof(a), typeof(eos)}(a, eos)
 layered_options(::OmegaLayered{O}) where {O} = O
+# :se (SplitExplicitRK2), :rk4 (RungeKutta4) or :fb (ForwardBackward)
+_layered_stepper(L::OmegaLayered) = get(layered_options(L), :stepper, :se)
 
 # compile-time choices derived from the options (kept as Symbols/Bools in `O` so
 # that it can be a type parameter)
-_layered_mixing(o) = o.del4 ? (o.del2 ? (NormalVelocity.Del2, NormalVelocity.Del4) :
-                               (NormalVelocity.Del4,)) :
-                     (o.del2 ? (NormalVelocity.Del2,) : ())
-_layered_hadv(o) = o.trHAdv === :fct ? TracerTendency.FCTHorzTracerAdv :
-                   o.trHAdv === :std ? TracerTendency.StdHorzTracerAdv :
-                   TracerTendency.NoHorzTracerAdv
 _layered_vadv_fct(o) = o.trVAdvFCT
 Base.show(io::IO, L::OmegaLayered{O}) where {O} = print(io, "OmegaLayered", O)
 
@@ -100,10 +97,30 @@ function omega_layered_config(Config, nVertLevels::Integer)
     config_has(Config.namelist, "omega") || return false
     nVertLevels > 1 || return false
     O = Config.namelist.dict["omega"]
-    stepper = lowercase(replace(string(get(get(O, "TimeIntegration", Dict()), "TimeStepper", "")),
-                                "-" => "", "_" => "", " " => ""))
-    return stepper == "splitexplicitrk2"
+    stepper = _layered_stepper_name(O)
+    stepper == "splitexplicitrk2" && return true
+    # other steppers (Milestone 4: RungeKutta4, ForwardBackward; the rest raise
+    # an error in ocn_physics_layered): multilayer runs that use any vertical
+    # physics; the others (e.g. merry_go_round: tracer transport only) keep the
+    # Milestone 2 path
+    T = get(O, "Tendencies", Dict())
+    return any(k -> Bool(get(T, k, true)),
+               ("PressureGradTendencyEnable", "VelVertMixTendencyEnable",
+                "TracerVertMixTendencyEnable", "ThicknessVertAdvTendencyEnable",
+                "VelocityVertAdvTendencyEnable"))
 end
+
+# the time step [s] of an Omega configuration
+function _layered_dt(Config)
+    ts = get(get(Config.namelist.dict["omega"], "TimeIntegration", Dict()), "TimeStep",
+             "0000_00:00:00")
+    ts isa Dates.Period && return Dates.value(Dates.Millisecond(ts)) / 1000
+    return omega_interval_seconds(ts)
+end
+
+_layered_stepper_name(O) =
+    lowercase(replace(string(get(get(O, "TimeIntegration", Dict()), "TimeStepper", "")),
+                      "-" => "", "_" => "", " " => ""))
 
 _read_host(path, name, nd) = begin
     ds = MPASMesh.open_model_dataset(path)
@@ -170,6 +187,11 @@ function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
                            RhoT0S0=eosParams.RhoT0S0, backend=backend) :
         opts.eos === :teos10 ? OmegaEos.Teos10Eos() : OmegaEos.ConstantEos()
     nT = max(nTracers, 1)
+    # Omega's constant EOS never computes N^2, which keeps the field's fill
+    # value (FillValueReal): no convective mixing and Ri -> infinity (no shear
+    # mixing)
+    bvf = z(N + 1, nC)
+    opts.eos === :constant && fill!(bvf, OL_FILL)
     a = (
         # vertical coordinate
         pInt=z(N + 1, nC), pMid=z(N, nC), sfcP=dev(sfcP), zInt=z(N + 1, nC), zMid=z(N, nC),
@@ -177,7 +199,7 @@ function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
         minLC=dev(Int32.(Array(VM.minLevelCell))), maxLC=dev(Int32.(Array(VM.maxLevelCell))),
         minLET=dev(minTop), minLEB=dev(minBot), maxLET=dev(maxTop), maxLEB=dev(maxBot),
         # equation of state
-        sv=z(N, nC), svDCt=z(N, nC), svDSa=z(N, nC), svDP=z(N, nC), bvf=z(N + 1, nC),
+        sv=z(N, nC), svDCt=z(N, nC), svDSa=z(N, nC), svDP=z(N, nC), bvf=bvf,
         dmsv=z(nC),
         # pressure gradient
         pgWork=OmegaPGrad.PGradFVWorkspace(backend, N, nC, nE), tidal=z(nC), sal=z(nC),
@@ -195,6 +217,13 @@ function OmegaLayered(Config, Mesh, opts::NamedTuple; nTracers::Integer,
         uTmp=z(N, nE), trTmp=z(nT, N, nC), eoeT=dev(eoeT), woeT=dev(woeT),
         # forcing
         normalStress=dev(stress), climo=dev(climo), piston=dev([Float64(piston)]),
+        # horizontal momentum terms (omega_layered_horz.jl)
+        horz=layered_horz_arrays(HM, N, Array(VM.minLevelCell), Array(VM.maxLevelCell), backend),
+        # provisional state of the unsplit Runge-Kutta stepper (omega_layered_unsplit.jl)
+        velTendOut=get(opts, :keepTend, false) ? z(N, nE) : nothing,
+        provis=get(opts, :stepper, :se) === :rk4 ?
+               (h=z(N, nC), u=z(N, nE), tr=z(nTracers, N, nC),
+                coef=layered_rk4_coefs(_layered_dt(Config), backend)) : nothing,
     )
     return OmegaLayered(opts, a, eos)
 end
@@ -820,56 +849,69 @@ function layered_ke!(L::OmegaLayered, u, Mesh; nthreads=DEFAULT_NTHREADS)
                                              a.minLEB, a.maxLET, VN, VME, ndrange=C.nCells)
 end
 
-"VertAdv::computeVerticalPseudoVelocity (momentum, `vel` = NormalVelocity) / ...Transport..."
-function layered_vert_velocity!(w, L::OmegaLayered, vel, h, dt, Mesh; nthreads=DEFAULT_NTHREADS)
+"""
+    layered_vert_velocity!(w, L, vel, h, dt, Mesh; proj=Val(1.0))
+
+VertAdv::computeVerticalPseudoVelocity (momentum, `vel` = NormalVelocity) /
+computeVerticalTransportPseudoVelocity (`vel` = NormalTransportVelocity), with
+the projection interval `ProjDt = proj * dt` of the ALE term.
+"""
+function layered_vert_velocity!(w, L::OmegaLayered, vel, h, dt, Mesh; proj::Val=Val(1.0),
+                                nthreads=DEFAULT_NTHREADS)
     a = L.a; VN, VME, _ = _val_sizes(Mesh)
     C = Mesh.HorzMesh.PrimaryCells; E = Mesh.HorzMesh.Edges
     ol_vert_pseudo_velocity!(KA.get_backend(w), nthreads)(
         w, vel, a.fluxHEdge, h, a.target, C.nEdgesOnCell, C.edgesOnCell, C.edgeSignOnCell,
-        E.dvEdge, C.areaCell, a.maxLET, a.minLC, a.maxLC, dt, Val(1.0), VN, VME,
+        E.dvEdge, C.areaCell, a.maxLET, a.minLC, a.maxLC, dt, proj, VN, VME,
         ndrange=C.nCells)
 end
 
 """
-    layered_mom_aux!(L, Prog, Mesh, dt)
+    layered_mom_aux!(L, Prog, Mesh, dt; proj=Val(1.0))
 
 AuxiliaryState::computeMomAux at the `[end]` time level (the parts the
-tendencies use): vertical auxiliary variables, edge thicknesses, cell kinetic
-energy and the momentum vertical pseudo-velocity (projection interval `dt`).
+tendencies use): vertical auxiliary variables, cell kinetic energy, edge
+thicknesses, vorticity, velocity divergence and Laplacian (omega_layered_horz.jl)
+and the momentum vertical pseudo-velocity (projection interval `proj * dt`).
+`Prog` is a `PrognosticVars` or any object whose `layerThickness`,
+`normalVelocity` and `tracers` have the state at `[end]`.
 """
-function layered_mom_aux!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFAULT_NTHREADS)
+function layered_mom_aux!(L::OmegaLayered, Prog, Mesh, dt; proj::Val=Val(1.0),
+                          nthreads=DEFAULT_NTHREADS)
     h = Prog.layerThickness[end]; u = Prog.normalVelocity[end]
     layered_mom_vert_aux!(L, h, Prog.tracers[end], Mesh; nthreads)
     layered_ke!(L, u, Mesh; nthreads)
     layered_edge_thickness!(L, h, Mesh; nthreads)
-    layered_options(L).velVAdv && layered_vert_velocity!(L.a.wMom, L, u, h, dt, Mesh; nthreads)
+    layered_horz_aux!(L, h, u, Mesh; nthreads)
+    layered_options(L).velVAdv && layered_vert_velocity!(L.a.wMom, L, u, h, dt, Mesh; proj,
+                                                        nthreads)
     return nothing
 end
 
 """
-    layered_velocity_tendency!(L, Tend, Prog, Diag, Mesh; viscDel2)
+    layered_velocity_tendency!(L, Tend, Prog, Diag, Mesh, btrPA; viscDel2)
 
-Tendencies::computeVelocityTendenciesOnly with `CoriolisTendMode::Separate` at
-the `[end]` level: relative-vorticity PV flux and KE gradient, barotropic
-pressure-anomaly gradient, del2/del4, vertical advection, surface stress,
-explicit bottom drag and the baroclinic pressure gradient.
+Tendencies::computeVelocityTendenciesOnly at the `[end]` level, in Omega's
+order: PV flux and KE gradient, barotropic pressure-anomaly gradient (split
+stepper; `btrPA === nothing` for the unsplit ones), del2/del4, vertical
+advection, surface stress, explicit bottom drag and the baroclinic pressure
+gradient. The split-explicit stepper uses `CoriolisTendMode::Separate` (PV flux
+of the relative vorticity only), the unsplit ones the full potential vorticity.
 """
 function layered_velocity_tendency!(L::OmegaLayered, Tend, Prog, Diag, Mesh, btrPA;
                                     viscDel2=nothing, nthreads=DEFAULT_NTHREADS)
-    NVel = NormalVelocity
     o = layered_options(L); a = L.a
     E = Mesh.HorzMesh.Edges
     VN, _, _ = _val_sizes(Mesh)
     backend = KA.get_backend(Tend.tendNormalVelocity)
     tend = Tend.tendNormalVelocity
     h = Prog.layerThickness[end]; u = Prog.normalVelocity[end]
-    diagnostic_compute!(Mesh, Diag, Prog; nthreads=nthreads)
-    NVel.compute_normal_velocity_tendency!(Tend, Prog, Diag, Mesh;
-        coriolis=o.pv ? NVel.vectorInvariantRelative : NVel.noCoriolis, forcings=(),
-        mixing=_layered_mixing(o), viscDel2=viscDel2, pressureGradient=NVel.noPressureGradient,
-        nthreads=nthreads)
-    OmegaPGrad.pgrad_barotropic!(tend, btrPA, a.dmsv, E.cellsOnEdge, E.dcEdge, a.minLEB,
-                                 a.maxLET; nthreads)
+    _zero!(tend, nthreads)
+    layered_pv_ke_tendency!(L, tend, u, Mesh, Val(btrPA === nothing); nthreads)
+    btrPA === nothing ||
+        OmegaPGrad.pgrad_barotropic!(tend, btrPA, a.dmsv, E.cellsOnEdge, E.dcEdge, a.minLEB,
+                                     a.maxLET; nthreads)
+    layered_mixing_tendency!(L, tend, Mesh; viscDel2, nthreads)
     o.velVAdv && ol_velocity_vadv!(backend, nthreads)(tend, u, a.fluxHEdge, a.wMom, E.cellsOnEdge,
                                                       a.minLEB, a.maxLET, VN, ndrange=E.nEdges)
     o.sfcStress && ol_sfc_stress!(backend, nthreads)(tend, a.normalStress, a.meanHEdge, a.minLEB,
@@ -886,6 +928,8 @@ function layered_velocity_tendency!(L::OmegaLayered, Tend, Prog, Diag, Mesh, btr
         OmegaPGrad.pgrad_centered!(tend, a.pMid, a.pInt, a.zInt, a.sv, a.tidal, a.sal,
                                    E.cellsOnEdge, E.dcEdge, a.minLEB, a.maxLET; nthreads)
     end
+    # the History stream asks for NormalVelocityTend: keep the last one
+    a.velTendOut === nothing || _copy!(a.velTendOut, tend, nthreads)
     return nothing
 end
 
@@ -900,22 +944,40 @@ transport vertical pseudo-velocity. Also leaves `Diag.thicknessFlux` =
 """
 function layered_thickness_tracer_aux!(L::OmegaLayered, Prog, Diag, Mesh, dt;
                                        nthreads=DEFAULT_NTHREADS)
+    h = Prog.layerThickness[end]
+    layered_mom_vert_aux!(L, h, Prog.tracers[end], Mesh; nthreads)
+    layered_edge_thickness!(L, h, Mesh; nthreads)
+    layered_transport_aux!(L, Prog.normalVelocity[end], h, Diag, Mesh, dt; add=Val(true),
+                           nthreads)
+    return nothing
+end
+
+"""
+    layered_transport_aux!(L, u, h, Diag, Mesh, dt; add=Val(false), proj=Val(1.0))
+
+The transport part of the auxiliary state (after the edge thicknesses):
+`NormalTransportVelocity` (plus the split-explicit correction when `add`),
+`ProvPseudoThickness` (over `dt`), the transport vertical pseudo-velocity
+(projection interval `proj * dt`), and `Diag.thicknessFlux` =
+`FluxPseudoThickEdge * NormalTransportVelocity` for the tracer advection.
+"""
+function layered_transport_aux!(L::OmegaLayered, u, h, Diag, Mesh, dt; add::Val=Val(false),
+                                proj::Val=Val(1.0), nthreads=DEFAULT_NTHREADS)
     o = layered_options(L); a = L.a
     VN, VME, _ = _val_sizes(Mesh)
     C = Mesh.HorzMesh.PrimaryCells; E = Mesh.HorzMesh.Edges
-    h = Prog.layerThickness[end]; u = Prog.normalVelocity[end]
     backend = KA.get_backend(h)
-    layered_mom_vert_aux!(L, h, Prog.tracers[end], Mesh; nthreads)
-    layered_edge_thickness!(L, h, Mesh; nthreads)
     ol_transport_aux!(backend, nthreads)(a.transVel, u, a.transAdd, a.minLEB, a.maxLET, VN,
-                                         Val(true), ndrange=E.nEdges)
+                                         add, ndrange=E.nEdges)
     ol_prov_thickness!(backend, nthreads)(a.provH, h, a.fluxHEdge, a.transVel, C.nEdgesOnCell,
                                           C.edgesOnCell, C.edgeSignOnCell, E.dvEdge, C.areaCell,
                                           a.minLEB, a.maxLET, a.minLC, a.maxLC, dt, VN, VME,
                                           ndrange=C.nCells)
-    (o.thickVAdv || o.trVAdv) && layered_vert_velocity!(a.wTr, L, a.transVel, h, dt, Mesh; nthreads)
-    ol_edge_flux!(backend, nthreads)(Diag.thicknessFlux, a.fluxHEdge, a.transVel,
-                                     ndrange=length(a.fluxHEdge))
+    (o.thickVAdv || o.trVAdv) && layered_vert_velocity!(a.wTr, L, a.transVel, h, dt, Mesh;
+                                                        proj, nthreads)
+    Diag === nothing ||
+        ol_edge_flux!(backend, nthreads)(Diag.thicknessFlux, a.fluxHEdge, a.transVel,
+                                         ndrange=length(a.fluxHEdge))
     return nothing
 end
 
@@ -952,23 +1014,26 @@ function layered_tracer_tendency!(L::OmegaLayered, Tend, Prog, Diag, Mesh, dt;
     S = Tend.tracerScratch
     tr = Prog.tracers[end]; h = Prog.layerThickness[end]
     ol_zero_tracer_tend!(backend, nthreads)(tend, a.minLC, a.maxLC, VNT, VN, ndrange=nC)
-    TT.horizontal_tracer_advection!(Tend, Prog, Diag, Mesh, dt, _layered_hadv(o);
-                                    nthreads=nthreads)
+    # (omega_layered_hadv.jl: TracerHorzAdvOnCell on the active layers)
+    layered_tracer_hadv!(L, Tend, tr, h, Diag, Mesh, dt; nthreads)
     if o.trVAdv
         O = o.trVAdvOrder
         c3 = Mesh.Transport.vertCoef3rd
         if o.trVAdvFCT
             ol_prov_tracers!(backend, nthreads)(S.provTracers, tr, h, tend, a.provH, dt, a.minLC,
                                                 a.maxLC, VNT, VN, ndrange=nC)
-            TT.vert_flux!(backend, nthreads)(S.vertFlux, S.vertLoFlux, S.provTracers, a.provH,
-                                             a.wTr, c3, VNT, VN, Val(O), Val(true), ndrange=nC)
-            TT.vert_fct_tend!(backend, nthreads)(tend, S.flxIn, S.flxOut, S.work, S.provTracers,
-                                                 a.provH, a.wTr, S.vertFlux, S.vertLoFlux, dt,
-                                                 VNT, VN, ndrange=nC)
+            # (omega_layered_vert.jl: the Milestone 2 kernels on each column's layers)
+            olv_vert_flux!(backend, nthreads)(S.vertFlux, S.vertLoFlux, S.provTracers, a.provH,
+                                              a.wTr, c3, a.minLC, a.maxLC, VNT, VN, Val(O),
+                                              Val(true), ndrange=nC)
+            olv_vert_fct_tend!(backend, nthreads)(tend, S.flxIn, S.flxOut, S.work, S.provTracers,
+                                                  a.provH, a.wTr, S.vertFlux, S.vertLoFlux, dt,
+                                                  a.minLC, a.maxLC, VNT, VN, ndrange=nC)
         else
-            TT.vert_flux!(backend, nthreads)(S.vertFlux, S.vertLoFlux, tr, h, a.wTr, c3, VNT, VN,
-                                             Val(O), Val(false), ndrange=nC)
-            TT.vert_std_tend!(backend, nthreads)(tend, S.vertFlux, VNT, VN, ndrange=nC)
+            olv_vert_flux!(backend, nthreads)(S.vertFlux, S.vertLoFlux, tr, h, a.wTr, c3, a.minLC,
+                                              a.maxLC, VNT, VN, Val(O), Val(false), ndrange=nC)
+            olv_vert_std_tend!(backend, nthreads)(tend, S.vertFlux, a.minLC, a.maxLC, VNT, VN,
+                                                  ndrange=nC)
         end
     end
     if o.restore
@@ -1021,10 +1086,15 @@ end
 
 TimeStepper::prepareNextStep (`AuxState->computeAll` with ProjDt = dt): the
 auxiliary state of the current level that the first iteration of the next step
-uses, and `Prog.ssh[end] = SshCell`.
+uses (and the transport velocity, for the History stream), and
+`Prog.ssh[end] = SshCell`.
 """
 function layered_prepare_step!(L::OmegaLayered, Prog, Mesh, dt; nthreads=DEFAULT_NTHREADS)
     layered_mom_aux!(L, Prog, Mesh, dt; nthreads)
+    # the transport part of computeAll (written to the History stream; the
+    # step recomputes it before use)
+    layered_transport_aux!(L, Prog.normalVelocity[end], Prog.layerThickness[end], nothing, Mesh,
+                           dt; nthreads)
     _copy!(Prog.ssh[end], L.a.sshCell, nthreads)
     return nothing
 end
@@ -1037,6 +1107,8 @@ then initializeBarotropicPressure and computeVelocitySplit on every time level.
 """
 function layered_init!(L::OmegaLayered, Prog::PrognosticVars, Mesh, dt;
                        nthreads=DEFAULT_NTHREADS)
+    # unsplit steppers: prepareFirstStep = prepareNextStep (omega_layered_unsplit.jl)
+    _layered_stepper(L) === :se || return layered_init_unsplit!(L, Prog, Mesh, dt; nthreads)
     a = L.a
     VN, _, _ = _val_sizes(Mesh)
     E = Mesh.HorzMesh.Edges; C = Mesh.HorzMesh.PrimaryCells
@@ -1187,6 +1259,10 @@ end
 
 _cfg_float(x) = x isa AbstractString ? parse(Float64, x) : Float64(x)
 
+_layered_history_contents(Config) =
+    config_has(Config.streams, "output") ?
+        string.(config_get(config_get(Config.streams, "output"), "contents", Any[])) : String[]
+
 """
     ocn_physics_layered(Config, Mesh) -> NamedTuple
 
@@ -1202,22 +1278,30 @@ function ocn_physics_layered(Config, Mesh)
     check(cond, what) = cond && push!(unsupported, what)
 
     TI = get(O, "TimeIntegration", Dict())
+    sname = _layered_stepper_name(O)
+    stepper = sname == "splitexplicitrk2" ? :se : sname == "rungekutta4" ? :rk4 :
+              sname == "forwardbackward" ? :fb : :bad
+    check(stepper === :bad, "TimeStepper = $(get(TI, "TimeStepper", "")) (multilayer)")
     MS = get(TI, "ModeSplitShare", Dict())
-    btrts = string(get(MS, "BtrTimeStepper", "Predictor-Corrector"))
-    check(btrts != "Predictor-Corrector", "BtrTimeStepper = $btrts (only Predictor-Corrector)")
-    check(on("ReinitSplitVelocity", MS), "ModeSplitShare.ReinitSplitVelocity = true")
+    if stepper === :se
+        btrts = string(get(MS, "BtrTimeStepper", "Predictor-Corrector"))
+        check(btrts != "Predictor-Corrector", "BtrTimeStepper = $btrts (only Predictor-Corrector)")
+        check(on("ReinitSplitVelocity", MS), "ModeSplitShare.ReinitSplitVelocity = true")
+    end
     A = get(O, "Advection", Dict())
     fluxthick = string(get(A, "FluxThicknessType", "Center"))
     check(lowercase(fluxthick) != "center", "Advection.FluxThicknessType = $fluxthick (only Center)")
     check(on("SSHTendencyEnable"),
-          "SSHTendencyEnable = true with SplitExplicitRK2 (Omega aborts)")
+          stepper === :se ? "SSHTendencyEnable = true with SplitExplicitRK2 (Omega aborts)" :
+                            "SSHTendencyEnable = true (multilayer)")
     thickFlux = on("ThicknessFluxTendencyEnable"; default=true)
-    check(!thickFlux, "ThicknessFluxTendencyEnable = false with SplitExplicitRK2")
+    check(stepper === :se && !thickFlux, "ThicknessFluxTendencyEnable = false with SplitExplicitRK2")
 
     pv, ke = on("PVTendencyEnable"; default=true), on("KETendencyEnable"; default=true)
     check(pv != ke, "PVTendencyEnable=$pv / KETendencyEnable=$ke (only both on or both off is ported)")
     del2 = on("VelDiffTendencyEnable"); del4 = on("VelHyperDiffTendencyEnable")
-    check(del4 && on("MeshScalingEnable", get(O, "HorzMesh", Dict())), "HorzMesh.MeshScalingEnable")
+    check((del2 || del4) && on("MeshScalingEnable", get(O, "HorzMesh", Dict())),
+          "HorzMesh.MeshScalingEnable")
 
     # pressure gradient
     PG = get(O, "PressureGrad", Dict())
@@ -1236,7 +1320,7 @@ function ocn_physics_layered(Config, Mesh)
     # equation of state
     E = get(O, "Eos", Dict())
     eosType = lowercase(string(get(E, "EosType", "teos10")))
-    eos = eosType == "linear" ? :linear : eosType == "teos10" ? :teos10 :
+    eos = eosType == "linear" ? :linear : eosType in ("teos10", "teos-10") ? :teos10 :
           eosType == "constant" ? :constant : :bad
     check(eos === :bad, "Eos.EosType = $eosType")
     EL = get(E, "Linear", Dict())
@@ -1321,7 +1405,7 @@ function ocn_physics_layered(Config, Mesh)
     isempty(unsupported) || error("Omega options not yet supported by UnstructuredOceans.jl:\n  - " *
                                   join(unsupported, "\n  - "))
 
-    opts = (pv=pv, del2=del2, del4=del4, thickFlux=thickFlux,
+    opts = (stepper=stepper, pv=pv, del2=del2, del4=del4, thickFlux=thickFlux,
             thickVAdv=on("ThicknessVertAdvTendencyEnable"; default=true),
             velVAdv=on("VelocityVertAdvTendencyEnable"; default=true),
             trHAdv=hadvOn ? (hfct ? :fct : :std) : :none,
@@ -1330,7 +1414,8 @@ function ocn_physics_layered(Config, Mesh)
             sfcStress=on("SfcStressForcingTendencyEnable"),
             restore=restore && !isempty(restoreIdx), restoreIdx=Tuple(restoreIdx),
             velVMix=velVMix, trVMix=trVMix, shear=shear, conv=conv, riSmoothLoops=riLoops,
-            drag=drag, iTemp=Int(iTemp), iSalt=Int(iSalt))
+            drag=drag, iTemp=Int(iTemp), iSalt=Int(iSalt),
+            keepTend="NormalVelocityTend" in _layered_history_contents(Config))
     L = OmegaLayered(Config, Mesh, opts; nTracers=nT, eosParams=eosParams,
                      vmixParams=vmixParams, dragCoeff=dragCoeff, piston=piston)
     return (layered=L,)

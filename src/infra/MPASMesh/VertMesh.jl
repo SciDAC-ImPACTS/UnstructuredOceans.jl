@@ -114,7 +114,7 @@ function ActiveLevels{Vertex}(mesh, maxLevelCell; backend=KA.CPU())
     return ActiveLevels(Adapt.adapt(backend, Top), Adapt.adapt(backend, Bot))
 end
 
-function VerticalMesh(mesh_fp, mesh; backend=KA.CPU())
+function VerticalMesh(mesh_fp, mesh; backend=KA.CPU(), partial_cells=_ -> false)
     
     ds = open_model_dataset(mesh_fp)
     
@@ -130,7 +130,9 @@ function VerticalMesh(mesh_fp, mesh; backend=KA.CPU())
     # check that the vertical mesh is stacked. Partial-cell / variable-column
     # masking (variable maxLevelCell) is deferred to a later phase; until then a
     # non-stacked mesh would be silently mis-simulated, so fail loudly instead.
-    if !all(maxLevelCell .== nVertLevels)
+    # (`partial_cells(nVertLevels)` is true for the Omega multilayer dynamics,
+    # which use per-column layer ranges throughout)
+    if !all(maxLevelCell .== nVertLevels) && !partial_cells(nVertLevels)
         error("""(VerticalMesh initialization)
               Vertical mesh is not stacked: maxLevelCell is not uniformly \
               nVertLevels = $nVertLevels (found range \

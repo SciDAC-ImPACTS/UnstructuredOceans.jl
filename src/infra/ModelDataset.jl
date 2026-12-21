@@ -121,6 +121,10 @@ record if the variable also has a (trailing, in Julia order) time dimension.
 """
 function read_first_time(var, nd::Int)
     a = Array(var)
+    # fill values (e.g. Omega/Polaris inactive layers below the sea floor) -> 0
+    if Missing <: eltype(a) && nonmissingtype(eltype(a)) !== Union{}
+        a = coalesce.(a, zero(nonmissingtype(eltype(a))))
+    end
     ndims(a) == nd && return a
     ndims(a) == nd + 1 || error("expected $nd or $(nd+1) dims, got size $(size(a))")
     return selectdim(a, ndims(a), 1) |> collect

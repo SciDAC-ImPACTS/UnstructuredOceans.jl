@@ -246,7 +246,8 @@ with the second derivatives from [`second_derivative_on_cell`](@ref). Missing
 (index-0) cells are dropped from the stencil (their weights are multiplied by a
 zero mask in Omega).
 """
-function advection_coefficients(hm, nVertLevels::Integer; order::Integer, on_sphere::Bool)
+function advection_coefficients(hm, nVertLevels::Integer; order::Integer, on_sphere::Bool,
+                                minLevelCell=nothing, maxLevelCell=nothing)
     PC, E = hm.PrimaryCells, hm.Edges
     nEdges, maxEdges = E.nEdges, PC.maxEdges
     maxAdv = 2 * maxEdges
@@ -261,19 +262,46 @@ function advection_coefficients(hm, nVertLevels::Integer; order::Integer, on_sph
     edgesOnCell = Array(PC.edgesOnCell); cellsOnEdge = Array(E.cellsOnEdge)
     dcEdge = Array(E.dcEdge); dvEdge = Array(E.dvEdge)
     boundaryEdge = Array(E.boundaryEdge)
-    # Omega BoundaryCell: cells touching an edge that is inactive (here: a
-    # boundary edge; columns are full depth), or with a missing neighbour
+    # Omega BoundaryCell: cells touching an edge that is inactive (a boundary
+    # edge, or, with columns of different depths, a layer outside the edge's
+    # [MinLayerEdgeBot, MaxLayerEdgeTop]), or with a missing neighbour
     boundaryCell = falses(PC.nCells)
     for c in 1:PC.nCells, i in 1:nEdgesOnCell[c]
         (boundaryEdge[edgesOnCell[i, c]] == 1 || cellsOnCell[i, c] == 0) && (boundaryCell[c] = true)
+    end
+    # per layer (only when the columns are not all full depth)
+    boundaryCellK = nothing
+    if minLevelCell !== nothing &&
+       !(all(==(1), minLevelCell) && all(==(nVertLevels), maxLevelCell))
+        mn = Array(minLevelCell); mx = Array(maxLevelCell)
+        boundaryCellK = falses(nVertLevels, PC.nCells)
+        for e in 1:nEdges
+            c1, c2 = cellsOnEdge[1, e], cellsOnEdge[2, e]
+            kmin = (c1 == 0 || c2 == 0) ? nVertLevels + 1 : max(mn[c1], mn[c2])
+            kmax = (c1 == 0 || c2 == 0) ? 0 : min(mx[c1], mx[c2])
+            for k in 1:nVertLevels
+                (k >= kmin && k <= kmax) && continue
+                c1 != 0 && (boundaryCellK[k, c1] = true)
+                c2 != 0 && (boundaryCellK[k, c2] = true)
+            end
+        end
+        for c in 1:PC.nCells, i in 1:nEdgesOnCell[c]
+            cellsOnCell[i, c] == 0 && (boundaryCellK[:, c] .= true)
+        end
     end
     derivTwo = second_derivative_on_cell(hm; on_sphere=on_sphere)
 
     for e in 1:nEdges
         c1, c2 = cellsOnEdge[1, e], cellsOnEdge[2, e]
         (c1 == 0 || c2 == 0) && continue
-        m = (boundaryCell[c1] || boundaryCell[c2]) ? 0.0 : 1.0
-        mask[:, e] .= m
+        if boundaryCellK === nothing
+            m = (boundaryCell[c1] || boundaryCell[c2]) ? 0.0 : 1.0
+            mask[:, e] .= m
+        else
+            for k in 1:nVertLevels
+                mask[k, e] = (boundaryCellK[k, c1] || boundaryCellK[k, c2]) ? 0.0 : 1.0
+            end
+        end
         list = Int[c1, c2]
         for c in (c1, c2), i in 1:nEdgesOnCell[c]
             cc = cellsOnCell[i, c]
@@ -324,7 +352,8 @@ function TransportVars(hm, vm; order::Integer=3, coef3rd::Real=0.25, on_sphere::
     nV = vm.nVertLevels
     nE = hm.Edges.nEdges
     nAdv, advCells, coefs, coefs3, mask =
-        advection_coefficients(hm, nV; order=order, on_sphere=on_sphere)
+        advection_coefficients(hm, nV; order=order, on_sphere=on_sphere,
+                               minLevelCell=vm.minLevelCell, maxLevelCell=vm.maxLevelCell)
     c3 = order == 3 ? Float64(coef3rd) : 0.0
     w = movementWeights === nothing ? ones(nV) : Float64.(collect(movementWeights))
     lat = latEdge === nothing ? zeros(nE) : Float64.(collect(latEdge))

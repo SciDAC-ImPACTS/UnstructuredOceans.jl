@@ -66,6 +66,10 @@ module UnstructuredOceans
     include("forward/physics_options.jl")
     include("forward/time_integration.jl")
     include("forward/omega_layered.jl")
+    include("forward/omega_layered_horz.jl")
+    include("forward/omega_layered_vert.jl")
+    include("forward/omega_layered_hadv.jl")
+    include("forward/omega_layered_unsplit.jl")
     include("forward/run_loop.jl")
 
     ###
