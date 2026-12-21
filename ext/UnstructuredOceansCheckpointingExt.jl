@@ -113,6 +113,13 @@ function _check_shadow(model::OceanModel, d_model::OceanModel)
             throw(ArgumentError("d_model.physics.layered must be a separate zero shadow of " *
                                 "model.physics.layered; build the shadow with ocn_init_shadows(model)"))
     end
+    if haskey(model.physics, :controls)
+        dc = get(d_model.physics, :controls, nothing)
+        (dc !== nothing && all(k -> haskey(dc, k) && getfield(dc, k) !== getfield(model.physics.controls, k),
+                               keys(model.physics.controls))) ||
+            throw(ArgumentError("d_model.physics.controls must hold separate zero shadows of " *
+                                "model.physics.controls; build the shadow with ocn_init_shadows(model)"))
+    end
     return nothing
 end
 

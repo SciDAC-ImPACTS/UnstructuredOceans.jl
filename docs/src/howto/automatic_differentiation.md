@@ -107,6 +107,22 @@ Each Revolve checkpoint holds only [`ocn_checkpoint_copy`](@ref)`(model)`:
 whole model instead. The checkpointed gradient is bitwise that of plain reverse
 mode (`checkpointing = false`), see `test/enzyme/test_Enzyme_checkpointed.jl`.
 
+On the shallow-water path the parameters live on the mesh, which is inactive
+for Enzyme. [`ocn_expose_controls`](@ref)`(model)` passes copies of them through
+the `controls` keyword of the steppers (`model.physics.controls`, same values,
+so the forward run is bitwise unchanged): the Laplacian viscosity `viscDel2`,
+the biharmonic `[ν₄, DivFactor]` (`viscDel4`), the wind stress on edges
+(`windStress`) and the manufactured-solution constants (`manufactured`).
+[`ocn_controls`](@ref)`(d_model)` returns their gradients.
+[`ocn_build_model`](@ref)`("omega.yml")` builds a model as the driver does, so a
+Polaris forward step can be differentiated directly: `scripts/ad/polaris_adjoint.jl`
+writes the sensitivity fields of a step to netCDF (`scripts/ad/plot_sensitivity.jl`
+plots them), and `scripts/ad/verify_adjoint.jl` runs the Taylor, dot,
+checkpointed-vs-plain and timing checks (`scripts/ad/compare_backends.jl`
+compares the CPU and GPU gradients). `test/enzyme/test_Enzyme_polaris_sw.jl`
+checks the Milestone-1 configurations (manufactured solution, geostrophic,
+barotropic gyre) on small Polaris inputs.
+
 Forward mode works on any model: seed `d_model = ocn_init_shadows(model)` (for
 example one entry of a parameter) and call `ocn_run_loop_fwd!(model, d_model,
 nsteps)`; `d_model.Prog` then holds the tangent of the final state.

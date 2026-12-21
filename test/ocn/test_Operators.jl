@@ -192,7 +192,7 @@ end
     khv! = NV.layer_thickness_vertex!(backend, nthreads)
     khv!(hv, lth, DualCells.cellsOnVertex, DualCells.kiteAreasOnVertex,
          DualCells.areaTriangle, DualCells.vertexDegree, nVertices,
-         ndrange=(nVertices, nVertLevels))
+         Val(size(DualCells.cellsOnVertex, 1)), ndrange=(nVertices, nVertLevels))
     hv = Array(hv)
     interior_v = [v for v in 1:nVertices if all(DualCells.cellsOnVertex[:, v] .!= 0)]
     @test maximum(abs, hv[:, interior_v] .- hconst) / hconst < 1e-10
@@ -221,13 +221,13 @@ end
     kke! = NV.kinetic_energy_cell!(backend, nthreads)
     kke!(kez, uvel, PrimaryCells.nEdgesOnCell, PrimaryCells.edgesOnCell,
          Edges.dcEdge, Edges.dvEdge, PrimaryCells.areaCell, nCells,
-         ndrange=(nCells, nVertLevels))
+         Val(size(PrimaryCells.edgesOnCell, 1)), ndrange=(nCells, nVertLevels))
     @test maximum(abs, Array(kez)) == 0.0
     uc = 0.7
     fill!(uvel, uc)
     kke!(kez, uvel, PrimaryCells.nEdgesOnCell, PrimaryCells.edgesOnCell,
          Edges.dcEdge, Edges.dvEdge, PrimaryCells.areaCell, nCells,
-         ndrange=(nCells, nVertLevels))
+         Val(size(PrimaryCells.edgesOnCell, 1)), ndrange=(nCells, nVertLevels))
     kez = Array(kez)
     interior_c = [c for c in 1:nCells if all(PrimaryCells.edgesOnCell[1:PrimaryCells.nEdgesOnCell[c], c] .!= 0)]
     @test maximum(abs, kez[:, interior_c] .- uc^2) / uc^2 < 1e-10

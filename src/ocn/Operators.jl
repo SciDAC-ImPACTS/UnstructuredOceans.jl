@@ -1,5 +1,68 @@
 using KernelAbstractions
 
+"""
+    static_foreach(f, Val(N), args...)
+
+Call `f(1, args...)`, ..., `f(N, args...)` as straight-line code (the loop is
+unrolled when the function is generated, before any LLVM pass runs). For loops in
+GPU kernels whose iterations need values in Enzyme's reverse pass: a loop that is
+still a loop when Enzyme differentiates the kernel gets its per-iteration cache in a
+buffer that every thread allocates with device `malloc` in the augmented forward
+kernel, which made those kernels ~10^4 times slower than the primal kernel. A static
+bound alone (`for i in 1:N` with `N` from a `Val`) does not prevent this unless LLVM
+fully unrolls the loop first, which it does not do for longer loops or loops with an
+inner loop. Unrolled, the cache is a few scalars in the per-thread tape.
+
+`f` should be a top-level function that gets every array as an argument: a closure
+that captures active and inactive arrays together fails in Enzyme (mismatched
+activity of the closure's fields).
+"""
+@generated function static_foreach(f::F, ::Val{N}, args::Vararg{Any, M}) where {F, N, M}
+    calls = [:(f($i, args...)) for i in 1:N]
+    return quote
+        Base.@_inline_meta
+        $(calls...)
+        return nothing
+    end
+end
+
+"""
+    static_reduce(f, init, Val(N), args...) -> acc
+
+`acc = f(1, init, args...)`, then `acc = f(i, acc, args...)` for i = 2..N, as
+straight-line code: a fold whose loop must not survive into Enzyme (see
+[`static_foreach`](@ref)). Same order of operations as the loop.
+"""
+@generated function static_reduce(f::F, init, ::Val{N}, args::Vararg{Any, M}) where {F, N, M}
+    steps = [:(acc = f($i, acc, args...)) for i in 1:N]
+    return quote
+        Base.@_inline_meta
+        acc = init
+        $(steps...)
+        return acc
+    end
+end
+
+"""
+    maybe_static_reduce(f, init, Val(N), Val(unroll), args...)
+
+`static_reduce(f, init, Val(N), args...)` when `unroll` is `true`, otherwise the
+same reduction as an ordinary loop (`acc = f(i, acc, args...)` for `i = 1:N`).
+For kernels where the unrolled form is needed on GPUs (Enzyme's malloc'd loop
+cache) but costs time in the CPU adjoint; pass `Val(KernelAbstractions.isgpu(backend))`.
+Both forms perform the same operations in the same order.
+"""
+@inline maybe_static_reduce(f::F, init, ::Val{N}, ::Val{true}, args::Vararg{Any, M}) where {F, N, M} =
+    static_reduce(f, init, Val(N), args...)
+@inline function maybe_static_reduce(f::F, init, ::Val{N}, ::Val{false},
+                                     args::Vararg{Any, M}) where {F, N, M}
+    acc = init
+    for i in 1:N
+        acc = f(i, acc, args...)
+    end
+    return acc
+end
+
 @doc raw"""
     DivergenceOnCell()
 

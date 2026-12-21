@@ -6,7 +6,7 @@ using UnPack
 using KernelAbstractions 
 using GPUArraysCore: @allowscalar
 using UnstructuredOceans: TendencyVars, PrognosticVars, DiagnosticVars, Mesh, ZeroOutVector!,
-            DEFAULT_NTHREADS
+            DEFAULT_NTHREADS, control_array
 
 const KA = KernelAbstractions
 
@@ -19,6 +19,7 @@ function compute_layer_thickness_tendency!(Tend::TendencyVars,
                                         Mesh::Mesh;
                                         thicknessForcings::Tuple=(),
                                         stageTime=nothing,
+                                        controls=nothing,
                                         thicknessFlux::Val=Val(true),
                                         nthreads=DEFAULT_NTHREADS)
     backend = KA.get_backend(Tend.tendLayerThickness)
@@ -36,7 +37,8 @@ function compute_layer_thickness_tendency!(Tend::TendencyVars,
 
     # source terms dispatched by type (compile-time tuple, AD-safe)
     for forcing in thicknessForcings
-        thickness_forcing_tendency!(Tend, Mesh, forcing; stageTime=stageTime, nthreads=nthreads)
+        thickness_forcing_tendency!(Tend, Mesh, forcing; stageTime=stageTime, controls=controls,
+                                    nthreads=nthreads)
     end
 end
 

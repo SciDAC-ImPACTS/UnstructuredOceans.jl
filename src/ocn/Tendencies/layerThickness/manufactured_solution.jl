@@ -13,7 +13,8 @@ abstract type ManufacturedThicknessForcing <: AbstractThicknessForcing end
 
 function thickness_forcing_tendency!(Tend::TendencyVars, Mesh::Mesh,
                                      ::Type{ManufacturedThicknessForcing};
-                                     stageTime=nothing, nthreads=DEFAULT_NTHREADS)
+                                     stageTime=nothing, controls=nothing,
+                                     nthreads=DEFAULT_NTHREADS)
     stageTime === nothing &&
         error("ManufacturedThicknessForcing needs the stage time (stageTime kwarg)")
     backend = KA.get_backend(Tend.tendLayerThickness)
@@ -21,7 +22,8 @@ function thickness_forcing_tendency!(Tend::TendencyVars, Mesh::Mesh,
     @unpack nCells, xᶜ, yᶜ = PrimaryCells
     nVertLevels = Mesh.VertMesh.nVertLevels
     kernel! = manufactured_thickness_kernel!(backend, nthreads)
-    kernel!(Tend.tendLayerThickness, xᶜ, yᶜ, Mesh.Forcing.manufactured, stageTime,
+    p = control_array(controls, Val(:manufactured), Mesh.Forcing.manufactured)
+    kernel!(Tend.tendLayerThickness, xᶜ, yᶜ, p, stageTime,
             nCells, ndrange=(nCells, nVertLevels))
     return nothing
 end

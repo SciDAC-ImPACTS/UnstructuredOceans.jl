@@ -9,7 +9,7 @@ using UnPack
 using KernelAbstractions
 using UnstructuredOceans: TendencyVars, PrognosticVars, DiagnosticVars, Mesh, ZeroOutVector!,
             DivergenceOnCell!, CurlOnVertex!,
-            DEFAULT_NTHREADS
+            DEFAULT_NTHREADS, control_array, static_foreach, static_reduce
 
 # include tendency methods
 include("pressure_gradient.jl")
@@ -34,7 +34,8 @@ forcing is a new type + method, not an edit here. `viscDel2` is the Laplacian
 viscosity as a length-1 device array; `nothing` (the default) means the mesh value
 `Mesh.HorzMesh.Edges.momentumDel2`. `pressureGradient` selects the
 pressure-gradient term (`sshGradient`, or `noPressureGradient` for the
-split-explicit baroclinic tendency).
+split-explicit baroclinic tendency). `controls` (a NamedTuple or `nothing`)
+replaces mesh parameters by separate arrays for AD (see [`control_array`](@ref)).
 """
 function compute_normal_velocity_tendency!(Tend::TendencyVars,
                                         Prog::PrognosticVars,
@@ -43,6 +44,7 @@ function compute_normal_velocity_tendency!(Tend::TendencyVars,
                                         coriolis::Type{<:Coriolis}=linearCoriolis,
                                         forcings::Tuple=(WindForcing,),
                                         viscDel2=nothing,
+                                        controls=nothing,
                                         stageTime=nothing,
                                         mixing::Tuple=(Del2,),
                                         pressureGradient::Type{<:PressureGradient}=sshGradient,
@@ -62,13 +64,15 @@ function compute_normal_velocity_tendency!(Tend::TendencyVars,
     # lateral mixing terms (compile-time tuple: Del2 and/or Del4)
     for term in mixing
         horizontal_momentum_mixing_tendency!(
-            Tend, Prog, Diag, Mesh, term; viscDel2=viscDel2, nthreads=nthreads)
+            Tend, Prog, Diag, Mesh, term; viscDel2=viscDel2, controls=controls,
+            nthreads=nthreads)
     end
 
     # Apply each configured forcing (dispatched by type). The tuple is a
     # compile-time constant, so this is AD-safe and unrolls with no runtime cost.
     for forcing in forcings
-        forcing_tendency!(Tend, Diag, Mesh, forcing; stageTime=stageTime, nthreads=nthreads)
+        forcing_tendency!(Tend, Diag, Mesh, forcing; stageTime=stageTime, controls=controls,
+                          nthreads=nthreads)
     end
 
 end

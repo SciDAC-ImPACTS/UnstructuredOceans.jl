@@ -14,6 +14,7 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
                                               Mesh::Mesh,
                                               ::Type{Del2};
                                               viscDel2=nothing,
+                                              controls=nothing,
                                               nthreads=DEFAULT_NTHREADS)
     backend = KA.get_backend(Tend.tendNormalVelocity)
 
@@ -47,8 +48,7 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
             viscDel2,
             boundaryEdge,
             maxLevelEdge.Top,
-            Val(VertMesh.nVertLevels),   # static vertical bound for a register-resident Enzyme tape
-            ndrange=nEdges)
+            ndrange=(nEdges, VertMesh.nVertLevels))
 
     # No host KA.synchronize: redundant on a single CUDA stream, and its
     # nonblocking sync worker segfaults Enzyme reverse mode (see UnstructuredOceansEnzymeExt).
@@ -56,6 +56,10 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
     @pack! Tend = tendNormalVelocity
 end
 
+# One thread per (edge, level): a level loop left in the kernel (several layers)
+# made Enzyme's GPU augmented forward device-malloc its cache in every thread (see
+# static_foreach in Operators.jl). The `k <= nLevels` guard keeps the active levels
+# of the former loop; same arithmetic per (k, iEdge).
 @kernel function horizontal_momentum_mixing_del2(tendency,
                                                   div,
                                                   relVort,
@@ -65,33 +69,24 @@ end
                                                   dvEdge,
                                                   viscDel2,
                                                   boundaryEdge,
-                                                  maxLevelEdgeTop,
-                                                  ::Val{nVertLevels}) where {nVertLevels}
+                                                  maxLevelEdgeTop)
 
-    iEdge = @index(Global, Linear)
+    iEdge, k = @index(Global, NTuple)
 
     if boundaryEdge[iEdge] != 1
-        @inbounds @private iCell1   = cellsOnEdge[1, iEdge]
-        @inbounds @private iCell2   = cellsOnEdge[2, iEdge]
-        @inbounds @private iVertex1 = verticesOnEdge[1, iEdge]
-        @inbounds @private iVertex2 = verticesOnEdge[2, iEdge]
+        @inbounds iCell1   = cellsOnEdge[1, iEdge]
+        @inbounds iCell2   = cellsOnEdge[2, iEdge]
+        @inbounds iVertex1 = verticesOnEdge[1, iEdge]
+        @inbounds iVertex2 = verticesOnEdge[2, iEdge]
 
-        @inbounds @private dcEdgeInv = 1.0 / dcEdge[iEdge]
-        @inbounds @private dvEdgeInv = 1.0 / dvEdge[iEdge]
+        @inbounds dcEdgeInv = 1.0 / dcEdge[iEdge]
+        @inbounds dvEdgeInv = 1.0 / dvEdge[iEdge]
 
-        # Static bound `nVertLevels` (a compile-time `Val`) instead of the runtime
-        # `maxLevelEdgeTop[iEdge]`: keeps Enzyme's reverse tape in registers rather
-        # than a per-thread device `malloc` (serialized global lock) that dominates
-        # the GPU adjoint. The `k <= nLevels` guard reproduces the exact active-level
-        # sum; a structured `if` (not an early `break`/`continue`) differentiates
-        # correctly under Enzyme reverse.
         @inbounds nLevels = maxLevelEdgeTop[iEdge]
-        for k in 1:nVertLevels
-            if k <= nLevels
-                @inbounds tendency[k, iEdge] += viscDel2[1] * (
-                    (div[k, iCell2]    - div[k, iCell1])    * dcEdgeInv -
-                    (relVort[k, iVertex2] - relVort[k, iVertex1]) * dvEdgeInv)
-            end
+        if k <= nLevels
+            @inbounds tendency[k, iEdge] += viscDel2[1] * (
+                (div[k, iCell2]    - div[k, iCell1])    * dcEdgeInv -
+                (relVort[k, iVertex2] - relVort[k, iVertex1]) * dvEdgeInv)
         end
     end
 end
@@ -109,13 +104,15 @@ L_e = m_e\\,\\frac{D_{c_2}-D_{c_1}}{d_{c,e}} - \\frac{\\zeta_{v_2}-\\zeta_{v_1}}
   - \\frac{\\zeta^{(2)}_{v_2}-\\zeta^{(2)}_{v_1}}{d_{v,e}}\\right]
 ```
 on interior edges, with ``\\gamma`` = `DivFactor`. ``\\nu_4`` and ``\\gamma`` come
-from `Edges.momentumDel4` (a device array, so no host scalar reaches the kernel).
+from `Edges.momentumDel4` (a device array, so no host scalar reaches the kernel),
+or from `controls.viscDel4` when given (a separate, differentiable copy).
 """
 function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
                                               Prog::PrognosticVars,
                                               Diag::DiagnosticVars,
                                               Mesh::Mesh,
                                               ::Type{Del4};
+                                              controls=nothing,
                                               nthreads=DEFAULT_NTHREADS, kwargs...)
     backend = KA.get_backend(Tend.tendNormalVelocity)
     @unpack Edges = Mesh.HorzMesh
@@ -131,9 +128,11 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
     DivergenceOnCell!(del2DivCell, del2Edge, divScratch, Mesh; nthreads=nthreads)
     CurlOnVertex!(del2RelVortVertex, del2Edge, Mesh; nthreads=nthreads)
 
+    # resolved here, from the inactive mesh, as viscDel2 above (see control_array)
+    viscDel4 = control_array(controls, Val(:viscDel4), Edges.momentumDel4)
     tend! = del4_tendency_kernel!(backend, nthreads)
     tend!(Tend.tendNormalVelocity, del2DivCell, del2RelVortVertex, cellsOnEdge,
-          verticesOnEdge, dcEdge, dvEdge, Edges.momentumDel4, boundaryEdge, nEdges,
+          verticesOnEdge, dcEdge, dvEdge, viscDel4, boundaryEdge, nEdges,
           ndrange=(nEdges, nVertLevels))
     return nothing
 end

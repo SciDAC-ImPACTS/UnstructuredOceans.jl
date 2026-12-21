@@ -18,6 +18,22 @@ no lanes sit idle.
 const DEFAULT_NTHREADS = 64
 
 """
+    control_array(controls, Val(name), default)
+
+The array a shallow-water tendency term reads for the parameter `name`:
+`controls[name]` if `controls` (the `controls` keyword of [`ocn_timestep`](@ref),
+a NamedTuple or `nothing`) has that key, otherwise `default` (the value stored on
+the mesh, e.g. `Mesh.HorzMesh.Edges.momentumDel4`). Mesh types are inactive for
+Enzyme, so a parameter is differentiable only through a separate array passed
+this way (see [`ocn_expose_controls`](@ref)); the values are the same, so the
+forward results do not change. Keys: `viscDel4` (`[ν₄, DivFactor]`), `windStress`
+(`windStressEdge`), `manufactured` (manufactured-solution constants).
+"""
+@inline control_array(::Nothing, ::Val, default) = default
+@inline control_array(c::NamedTuple, ::Val{K}, default) where {K} =
+    haskey(c, K) ? getfield(c, K) : default
+
+"""
     AbstractArchitecture
 
 Supertype for the compute architectures UnstructuredOceans runs on. Concrete subtypes are
