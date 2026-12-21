@@ -118,7 +118,7 @@ end
 # ---------------------------------------------------------------------------
 # SfcThicknessForcingOnCell
 # ---------------------------------------------------------------------------
-@kernel function sfc_thickness_kernel!(tend, @Const(F), @Const(minLC), @Const(maxLC))
+@kernel function sfc_thickness_kernel!(tend, F, minLC, maxLC)
     c = @index(Global, Linear)
     @inbounds begin
         kt = minLC[c]
@@ -139,8 +139,8 @@ end
 # ---------------------------------------------------------------------------
 # SfcTracerForcingOnCell
 # ---------------------------------------------------------------------------
-@kernel function sfc_tracer_kernel!(tend, sfcTrFlux, @Const(tr), @Const(F), @Const(minLC),
-                                    @Const(maxLC), ::Val{IT}, ::Val{IS}, ::Val{Teos},
+@kernel function sfc_tracer_kernel!(tend, sfcTrFlux, tr, F, minLC,
+                                    maxLC, ::Val{IT}, ::Val{IS}, ::Val{Teos},
                                     ::Val{SW}) where {IT, IS, Teos, SW}
     c = @index(Global, Linear)
     @inbounds begin
@@ -198,8 +198,8 @@ end
                            P[4] * exp(-kb * Depth))
 end
 
-@kernel function penetrating_sw_kernel!(tend, @Const(zInt), @Const(F), @Const(kRed),
-                                        @Const(kBlue), @Const(P), @Const(minLC), @Const(maxLC),
+@kernel function penetrating_sw_kernel!(tend, zInt, F, kRed,
+                                        kBlue, P, minLC, maxLC,
                                         ::Val{IT}, ::Val{N}) where {IT, N}
     c = @index(Global, Linear)
     @inbounds begin

@@ -101,12 +101,12 @@ Diffusion-form Thomas algorithm for column `i` (Omega
     return nothing
 end
 
-@kernel function thomas_kernel!(Y, Dw, Xw, @Const(DL), @Const(D), @Const(DU), @Const(X), n)
+@kernel function thomas_kernel!(Y, Dw, Xw, DL, D, DU, X, n)
     i = @index(Global, Linear)
     thomas_column!(Y, Dw, Xw, DL, D, DU, X, i, n)
 end
 
-@kernel function thomas_diffusion_kernel!(Y, Hw, Xw, @Const(G), @Const(H), @Const(X), n)
+@kernel function thomas_diffusion_kernel!(Y, Hw, Xw, G, H, X, n)
     i = @index(Global, Linear)
     thomas_diffusion_column!(Y, Hw, Xw, G, H, X, i, n)
 end

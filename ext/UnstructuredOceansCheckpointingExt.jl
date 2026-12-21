@@ -68,6 +68,7 @@ end
 function UnstructuredOceans.ocn_run_loop_checkpointed!(model::OceanModel, d_model::OceanModel,
                                          nsteps::Int; mode = Enzyme.Reverse, nsnaps::Int = 4, verbose::Int = 0)
     backend  = KA.get_backend(model.Prog.ssh[end])
+    UnstructuredOceans.ensure_ad_device_heap!(backend)   # GPU tape heap; no-op on CPU
     sumGPU   = KA.zeros(backend, Float64, 1)
     d_sumGPU = KA.ones(backend, Float64, 1)   # seed d(loss)/d(loss) = 1
     scheme   = Revolve(nsnaps; verbose = verbose)

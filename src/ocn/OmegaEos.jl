@@ -434,8 +434,8 @@ end
 # Column kernels (one work-item per cell)
 # ---------------------------------------------------------------------------
 
-@kernel function specvol_kernel!(SpecVol, @Const(Ct), @Const(Sa), @Const(P), @Const(coeffs),
-                                 @Const(minLayerCell), @Const(maxLayerCell),
+@kernel function specvol_kernel!(SpecVol, Ct, Sa, P, coeffs,
+                                 minLayerCell, maxLayerCell,
                                  ::Val{N}, code, ::Val{KDisp}) where {N, KDisp}
     iCell = @index(Global, Linear)
     @inbounds begin
@@ -472,8 +472,8 @@ function compute_specvol!(SpecVol, eos::AbstractEos, Ct, Sa, P, minLayerCell, ma
 end
 
 @kernel function specvol_derivs_kernel!(SpecVol, SpecVolDCt, SpecVolDSa, SpecVolDP,
-                                        @Const(Ct), @Const(Sa), @Const(P), @Const(coeffs),
-                                        @Const(minLayerCell), @Const(maxLayerCell),
+                                        Ct, Sa, P, coeffs,
+                                        minLayerCell, maxLayerCell,
                                         ::Val{N}, code) where {N}
     iCell = @index(Global, Linear)
     @inbounds begin
@@ -511,8 +511,8 @@ function compute_specvol_and_derivs!(SpecVol, SpecVolDCt, SpecVolDSa, SpecVolDP,
     return nothing
 end
 
-@kernel function bvf_teos10_kernel!(BVF, @Const(Ct), @Const(Sa), @Const(P), @Const(SpecVol),
-                                    @Const(minLayerCell), @Const(maxLayerCell),
+@kernel function bvf_teos10_kernel!(BVF, Ct, Sa, P, SpecVol,
+                                    minLayerCell, maxLayerCell,
                                     ::Val{N}) where {N}
     iCell = @index(Global, Linear)
     @inbounds begin
@@ -541,8 +541,8 @@ end
     end
 end
 
-@kernel function bvf_linear_kernel!(BVF, @Const(SpecVol), @Const(GeomZMid),
-                                    @Const(minLayerCell), @Const(maxLayerCell),
+@kernel function bvf_linear_kernel!(BVF, SpecVol, GeomZMid,
+                                    minLayerCell, maxLayerCell,
                                     ::Val{N}) where {N}
     iCell = @index(Global, Linear)
     @inbounds begin
@@ -586,8 +586,8 @@ function compute_bvf_sq!(BVF, eos::AbstractEos, Ct, Sa, P, SpecVol, GeomZMid,
     return BVF
 end
 
-@kernel function depth_mean_specvol_kernel!(DMSV, @Const(GeomZInterface), @Const(PressureInterface),
-                                            @Const(minLayerCell), @Const(maxLayerCell))
+@kernel function depth_mean_specvol_kernel!(DMSV, GeomZInterface, PressureInterface,
+                                            minLayerCell, maxLayerCell)
     iCell = @index(Global, Linear)
     @inbounds begin
         kmin = minLayerCell[iCell]

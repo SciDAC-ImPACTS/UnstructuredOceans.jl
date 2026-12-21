@@ -65,8 +65,8 @@ submeso_time_scale(fEdge, Tau) = [sqrt(f * f + 1.0 / (Tau * Tau)) for f in Array
 # ---------------------------------------------------------------------------
 # MixedLayerAuxVars::computeVarsOnCell
 # ---------------------------------------------------------------------------
-@kernel function mixed_layer_kernel!(mlIdx, mlDepth, @Const(svDisp), @Const(zInt), @Const(zMid),
-                                     @Const(minLC), @Const(maxLC), ::Val{N}) where {N}
+@kernel function mixed_layer_kernel!(mlIdx, mlDepth, svDisp, zInt, zMid,
+                                     minLC, maxLC, ::Val{N}) where {N}
     c = @index(Global, Linear)
     @inbounds begin
         KMin = Int(minLC[c]); KMax = Int(maxLC[c])
@@ -136,9 +136,9 @@ end
 @inline _gz_edge(zMid, K, c0, c1, inv) = inv * (zMid[K, c1] - zMid[K, c0])
 @inline _gb_edge(sv, K, c0, c1, inv) = -Gravity * RhoSw * inv * (sv[K, c1] - sv[K, c0])
 
-@kernel function buoy_grad_kernel!(gbI, @Const(sv), @Const(meanH), @Const(zMid), @Const(bvf),
-                                   @Const(cellsOnEdge), @Const(dcEdge), @Const(minLEB),
-                                   @Const(maxLET), ::Val{N}) where {N}
+@kernel function buoy_grad_kernel!(gbI, sv, meanH, zMid, bvf,
+                                   cellsOnEdge, dcEdge, minLEB,
+                                   maxLET, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         kmin = Int(minLEB[e]); kmax = Int(maxLET[e])
@@ -194,10 +194,10 @@ end
     return Factor * shape_function(ZEdge, MLD)
 end
 
-@kernel function eddy_velocity_kernel!(ev, @Const(mlDepth), @Const(mlIdx), @Const(bvf),
-                                       @Const(meanH), @Const(gbI), @Const(ts), @Const(zInt),
-                                       @Const(cellsOnEdge), @Const(dcEdge), @Const(minLC),
-                                       @Const(minLEB), @Const(maxLET), @Const(P),
+@kernel function eddy_velocity_kernel!(ev, mlDepth, mlIdx, bvf,
+                                       meanH, gbI, ts, zInt,
+                                       cellsOnEdge, dcEdge, minLC,
+                                       minLEB, maxLET, P,
                                        ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin

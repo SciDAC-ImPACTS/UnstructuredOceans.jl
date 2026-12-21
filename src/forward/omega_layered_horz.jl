@@ -61,12 +61,12 @@ function layered_horz_arrays(HM, N, minLC, maxLC, backend)
 end
 
 # VorticityAuxVars::computeVarsOnVertex
-@kernel function olh_vort_vertex!(relVort, normRelVort, normPlanetVort, @Const(h), @Const(u),
-                                  @Const(cellsOnVertex), @Const(edgesOnVertex),
-                                  @Const(edgeSignOnVertex), @Const(kiteAreas),
-                                  @Const(areaTriangle), @Const(dcEdge), @Const(fVertex),
-                                  @Const(minLC), @Const(maxLC), @Const(minLET), @Const(maxLEB),
-                                  @Const(minLVT), @Const(maxLVB), ::Val{N}, ::Val{VD}) where {N, VD}
+@kernel function olh_vort_vertex!(relVort, normRelVort, normPlanetVort, h, u,
+                                  cellsOnVertex, edgesOnVertex,
+                                  edgeSignOnVertex, kiteAreas,
+                                  areaTriangle, dcEdge, fVertex,
+                                  minLC, maxLC, minLET, maxLEB,
+                                  minLVT, maxLVB, ::Val{N}, ::Val{VD}) where {N, VD}
     v = @index(Global, Linear)
     @inbounds begin
         invA = 1.0 / areaTriangle[v]
@@ -95,9 +95,9 @@ end
 end
 
 # VorticityAuxVars::computeVarsOnEdge
-@kernel function olh_vort_edge!(normRelVortE, normPlanetVortE, @Const(normRelVort),
-                                @Const(normPlanetVort), @Const(verticesOnEdge), @Const(minLET),
-                                @Const(maxLEB), ::Val{N}) where {N}
+@kernel function olh_vort_edge!(normRelVortE, normPlanetVortE, normRelVort,
+                                normPlanetVort, verticesOnEdge, minLET,
+                                maxLEB, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         v0 = verticesOnEdge[1, e]; v1 = verticesOnEdge[2, e]
@@ -112,9 +112,9 @@ end
 end
 
 # KineticAuxVars::computeVarsOnCell (VelocityDivCell)
-@kernel function olh_vel_div_cell!(div, @Const(u), @Const(nEdgesOnCell), @Const(edgesOnCell),
-                                   @Const(edgeSignOnCell), @Const(dvEdge), @Const(areaCell),
-                                   @Const(minLC), @Const(maxLC), ::Val{N}, ::Val{ME}) where {N, ME}
+@kernel function olh_vel_div_cell!(div, u, nEdgesOnCell, edgesOnCell,
+                                   edgeSignOnCell, dvEdge, areaCell,
+                                   minLC, maxLC, ::Val{N}, ::Val{ME}) where {N, ME}
     c = @index(Global, Linear)
     @inbounds begin
         invA = 1.0 / areaCell[c]
@@ -135,9 +135,9 @@ end
 end
 
 # VelocityDel2AuxVars::computeVarsOnEdge (after zeroEdgeField)
-@kernel function olh_del2_edge!(del2Edge, @Const(div), @Const(relVort), @Const(cellsOnEdge),
-                                @Const(verticesOnEdge), @Const(dcEdge), @Const(dvEdge),
-                                @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
+@kernel function olh_del2_edge!(del2Edge, div, relVort, cellsOnEdge,
+                                verticesOnEdge, dcEdge, dvEdge,
+                                minLEB, maxLET, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
@@ -158,10 +158,10 @@ end
 end
 
 # VelocityDel2AuxVars::computeVarsOnCell
-@kernel function olh_del2_cell!(del2Div, @Const(del2Edge), @Const(nEdgesOnCell),
-                                @Const(edgesOnCell), @Const(edgeSignOnCell), @Const(dvEdge),
-                                @Const(areaCell), @Const(minLEB), @Const(maxLET),
-                                @Const(minLC), @Const(maxLC), ::Val{N}, ::Val{ME}) where {N, ME}
+@kernel function olh_del2_cell!(del2Div, del2Edge, nEdgesOnCell,
+                                edgesOnCell, edgeSignOnCell, dvEdge,
+                                areaCell, minLEB, maxLET,
+                                minLC, maxLC, ::Val{N}, ::Val{ME}) where {N, ME}
     c = @index(Global, Linear)
     @inbounds begin
         invA = 1.0 / areaCell[c]
@@ -184,9 +184,9 @@ end
 end
 
 # VelocityDel2AuxVars::computeVarsOnVertex
-@kernel function olh_del2_vertex!(del2Vort, @Const(del2Edge), @Const(edgesOnVertex),
-                                  @Const(edgeSignOnVertex), @Const(areaTriangle), @Const(dcEdge),
-                                  @Const(minLET), @Const(maxLEB), @Const(minLVT), @Const(maxLVB),
+@kernel function olh_del2_vertex!(del2Vort, del2Edge, edgesOnVertex,
+                                  edgeSignOnVertex, areaTriangle, dcEdge,
+                                  minLET, maxLEB, minLVT, maxLVB,
                                   ::Val{N}, ::Val{VD}) where {N, VD}
     v = @index(Global, Linear)
     @inbounds begin
@@ -210,9 +210,9 @@ end
 # PotentialVortHAdvOnEdge: WithF = true is the full potential vorticity
 # (relative + planetary), WithF = false the relative-vorticity form used with
 # CoriolisTendMode::Separate (split-explicit)
-@kernel function olh_pv_flux!(tend, @Const(normRelVortE), @Const(normPlanetVortE), @Const(fluxH),
-                              @Const(u), @Const(nEdgesOnEdge), @Const(edgesOnEdge),
-                              @Const(weightsOnEdge), @Const(minLEB), @Const(maxLET),
+@kernel function olh_pv_flux!(tend, normRelVortE, normPlanetVortE, fluxH,
+                              u, nEdgesOnEdge, edgesOnEdge,
+                              weightsOnEdge, minLEB, maxLET,
                               ::Val{N}, ::Val{MEE}, ::Val{WithF}) where {N, MEE, WithF}
     e = @index(Global, Linear)
     @inbounds begin
@@ -239,8 +239,8 @@ end
 end
 
 # KEGradOnEdge
-@kernel function olh_ke_grad!(tend, @Const(ke), @Const(cellsOnEdge), @Const(dcEdge),
-                              @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
+@kernel function olh_ke_grad!(tend, ke, cellsOnEdge, dcEdge,
+                              minLEB, maxLET, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
@@ -261,9 +261,9 @@ end
 @inline _mesh_scaling(s::AbstractVector, e) = @inbounds s[e]
 
 # VelocityDiffusionOnEdge
-@kernel function olh_vel_diff!(tend, @Const(div), @Const(relVort), @Const(cellsOnEdge),
-                               @Const(verticesOnEdge), @Const(dcEdge), @Const(dvEdge), visc,
-                               scaling, @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
+@kernel function olh_vel_diff!(tend, div, relVort, cellsOnEdge,
+                               verticesOnEdge, dcEdge, dvEdge, visc,
+                               scaling, minLEB, maxLET, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
@@ -283,9 +283,9 @@ end
 end
 
 # VelocityHyperDiffOnEdge; del4 = [ViscDel4, DivFactor]
-@kernel function olh_vel_hyperdiff!(tend, @Const(del2Div), @Const(del2Vort), @Const(cellsOnEdge),
-                                    @Const(verticesOnEdge), @Const(dcEdge), @Const(dvEdge),
-                                    @Const(del4), scaling, @Const(minLEB), @Const(maxLET),
+@kernel function olh_vel_hyperdiff!(tend, del2Div, del2Vort, cellsOnEdge,
+                                    verticesOnEdge, dcEdge, dvEdge,
+                                    del4, scaling, minLEB, maxLET,
                                     ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin

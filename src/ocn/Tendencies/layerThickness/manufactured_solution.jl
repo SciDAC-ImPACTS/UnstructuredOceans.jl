@@ -26,8 +26,8 @@ function thickness_forcing_tendency!(Tend::TendencyVars, Mesh::Mesh,
     return nothing
 end
 
-@kernel function manufactured_thickness_kernel!(tendency, @Const(xCell), @Const(yCell),
-                                                @Const(p), @Const(stageTime),
+@kernel function manufactured_thickness_kernel!(tendency, xCell, yCell,
+                                                p, stageTime,
                                                 arrayLength)
     iCell, k = @index(Global, NTuple)
     if iCell < arrayLength + 1

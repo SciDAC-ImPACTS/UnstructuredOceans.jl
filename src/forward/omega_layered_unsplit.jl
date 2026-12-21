@@ -27,8 +27,8 @@ _lview(h, u, tr) = (layerThickness=(h,), normalVelocity=(u,), tracers=(tr,))
 
 # TimeStepper::updateVelocityByTend: uOut = uIn + (F dt) tend on the active
 # layers of each edge
-@kernel function olu_update_velocity!(uOut, @Const(uIn), @Const(tend), @Const(dt),
-                                      @Const(minLEB), @Const(maxLET), ::Val{F},
+@kernel function olu_update_velocity!(uOut, uIn, tend, dt,
+                                      minLEB, maxLET, ::Val{F},
                                       ::Val{N}) where {F, N}
     e = @index(Global, Linear)
     @inbounds begin
@@ -42,7 +42,7 @@ _lview(h, u, tr) = (layerThickness=(h,), normalVelocity=(u,), tracers=(tr,))
 end
 
 # updateStateByTend(State, Next, State, Next, B dt): x += (B dt) tend (in place)
-@kernel function olu_accumulate!(x, @Const(tend), @Const(dt), @Const(kmin), @Const(kmax),
+@kernel function olu_accumulate!(x, tend, dt, kmin, kmax,
                                  ::Val{F}, ::Val{N}) where {F, N}
     i = @index(Global, Linear)
     @inbounds begin
@@ -56,7 +56,7 @@ end
 end
 
 # TimeStepper::weightTracers: acc = tr * h
-@kernel function olu_weight_tracers!(acc, @Const(tr), @Const(h), @Const(minLC), @Const(maxLC),
+@kernel function olu_weight_tracers!(acc, tr, h, minLC, maxLC,
                                      ::Val{NT}, ::Val{N}) where {NT, N}
     c = @index(Global, Linear)
     @inbounds for k in 1:N, l in 1:NT
@@ -67,8 +67,8 @@ end
 end
 
 # TimeStepper::accumulateTracersUpdate: acc += (B dt) tend
-@kernel function olu_accumulate_tracers!(acc, @Const(tend), @Const(dt), @Const(minLC),
-                                         @Const(maxLC), ::Val{F}, ::Val{NT},
+@kernel function olu_accumulate_tracers!(acc, tend, dt, minLC,
+                                         maxLC, ::Val{F}, ::Val{NT},
                                          ::Val{N}) where {F, NT, N}
     c = @index(Global, Linear)
     @inbounds begin
@@ -83,8 +83,8 @@ end
 
 # TimeStepper::updateTracersByTend with coefficient F dt:
 # out = (tr h0 + (F dt) tend) / h1
-@kernel function olu_update_tracers!(out, @Const(tr), @Const(h0), @Const(h1), @Const(tend),
-                                     @Const(dt), @Const(minLC), @Const(maxLC), ::Val{F},
+@kernel function olu_update_tracers!(out, tr, h0, h1, tend,
+                                     dt, minLC, maxLC, ::Val{F},
                                      ::Val{NT}, ::Val{N}) where {F, NT, N}
     c = @index(Global, Linear)
     @inbounds begin
@@ -98,7 +98,7 @@ end
 end
 
 # TimeStepper::finalizeTracersUpdate: tr /= h
-@kernel function olu_finalize_tracers!(tr, @Const(h), @Const(minLC), @Const(maxLC), ::Val{NT},
+@kernel function olu_finalize_tracers!(tr, h, minLC, maxLC, ::Val{NT},
                                        ::Val{N}) where {NT, N}
     c = @index(Global, Linear)
     @inbounds for k in 1:N, l in 1:NT

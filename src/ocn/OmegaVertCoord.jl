@@ -32,9 +32,9 @@ export compute_pressure!, compute_geom_z!, compute_total_pseudo_thickness!,
 
 const NTHREADS = 64
 
-@kernel function pressure_kernel!(PressureInterface, PressureMid, @Const(PseudoThickness),
-                                  @Const(SurfacePressure), @Const(minLayerCell),
-                                  @Const(maxLayerCell), ::Val{N}) where {N}
+@kernel function pressure_kernel!(PressureInterface, PressureMid, PseudoThickness,
+                                  SurfacePressure, minLayerCell,
+                                  maxLayerCell, ::Val{N}) where {N}
     iCell = @index(Global, Linear)
     @inbounds begin
         kmin = minLayerCell[iCell]
@@ -71,9 +71,9 @@ function compute_pressure!(PressureInterface, PressureMid, PseudoThickness, Surf
     return nothing
 end
 
-@kernel function geom_z_kernel!(GeomZInterface, GeomZMid, SshCell, @Const(PseudoThickness),
-                                @Const(SpecVol), @Const(BottomGeomDepth),
-                                @Const(minLayerCell), @Const(maxLayerCell),
+@kernel function geom_z_kernel!(GeomZInterface, GeomZMid, SshCell, PseudoThickness,
+                                SpecVol, BottomGeomDepth,
+                                minLayerCell, maxLayerCell,
                                 ::Val{N}) where {N}
     iCell = @index(Global, Linear)
     @inbounds begin
@@ -112,8 +112,8 @@ function compute_geom_z!(GeomZInterface, GeomZMid, SshCell, PseudoThickness, Spe
     return nothing
 end
 
-@kernel function total_thickness_kernel!(Total, @Const(PseudoThickness), @Const(minLayerCell),
-                                         @Const(maxLayerCell), ::Val{N}) where {N}
+@kernel function total_thickness_kernel!(Total, PseudoThickness, minLayerCell,
+                                         maxLayerCell, ::Val{N}) where {N}
     iCell = @index(Global, Linear)
     @inbounds begin
         kmin = minLayerCell[iCell]
@@ -138,9 +138,9 @@ function compute_total_pseudo_thickness!(Total, PseudoThickness, minLayerCell, m
     return Total
 end
 
-@kernel function geopotential_kernel!(GeopotMid, @Const(GeomZMid), @Const(TidalPotential),
-                                      @Const(SelfAttractionLoading), @Const(minLayerCell),
-                                      @Const(maxLayerCell), ::Val{N}) where {N}
+@kernel function geopotential_kernel!(GeopotMid, GeomZMid, TidalPotential,
+                                      SelfAttractionLoading, minLayerCell,
+                                      maxLayerCell, ::Val{N}) where {N}
     iCell = @index(Global, Linear)
     @inbounds begin
         kmin = minLayerCell[iCell]
@@ -165,9 +165,9 @@ function compute_geopotential!(GeopotMid, GeomZMid, TidalPotential, SelfAttracti
     return GeopotMid
 end
 
-@kernel function target_thickness_kernel!(Target, @Const(PressureInterface),
-                                          @Const(RefPseudoThickness), @Const(MovementWeights),
-                                          @Const(minLayerCell), @Const(maxLayerCell),
+@kernel function target_thickness_kernel!(Target, PressureInterface,
+                                          RefPseudoThickness, MovementWeights,
+                                          minLayerCell, maxLayerCell,
                                           ::Val{N}) where {N}
     iCell = @index(Global, Linear)
     @inbounds begin

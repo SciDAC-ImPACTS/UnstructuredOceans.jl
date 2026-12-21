@@ -276,7 +276,7 @@ end
 # Small kernels (Omega-exact arithmetic)
 # ---------------------------------------------------------------------------
 
-@kernel function ol_copy!(dst, @Const(src))
+@kernel function ol_copy!(dst, src)
     i = @index(Global, Linear)
     @inbounds dst[i] = src[i]
 end
@@ -290,8 +290,8 @@ _copy!(dst, src, nthreads) = (ol_copy!(KA.get_backend(dst), nthreads)(dst, src, 
 _zero!(dst, nthreads) = (ol_zero!(KA.get_backend(dst), nthreads)(dst, ndrange=length(dst)); dst)
 
 # PseudoThicknessAuxVars::computeVarsOnEdge (FluxThickEdgeOption::Center)
-@kernel function ol_edge_thickness!(meanH, fluxH, @Const(h), @Const(cellsOnEdge),
-                                    @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
+@kernel function ol_edge_thickness!(meanH, fluxH, h, cellsOnEdge,
+                                    minLEB, maxLET, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         c0 = cellsOnEdge[1, e]; c1 = cellsOnEdge[2, e]
@@ -306,9 +306,9 @@ _zero!(dst, nthreads) = (ol_zero!(KA.get_backend(dst), nthreads)(dst, ndrange=le
 end
 
 # KineticAuxVars::computeVarsOnCell (kinetic energy part)
-@kernel function ol_ke_cell!(ke, @Const(u), @Const(nEdgesOnCell), @Const(edgesOnCell),
-                             @Const(dvEdge), @Const(dcEdge), @Const(areaCell),
-                             @Const(minLC), @Const(maxLC), @Const(minLEB), @Const(maxLET),
+@kernel function ol_ke_cell!(ke, u, nEdgesOnCell, edgesOnCell,
+                             dvEdge, dcEdge, areaCell,
+                             minLC, maxLC, minLEB, maxLET,
                              ::Val{N}, ::Val{ME}) where {N, ME}
     c = @index(Global, Linear)
     @inbounds begin
@@ -331,9 +331,9 @@ end
 end
 
 # CoriolisAccelerationOnEdge (2-D form): Tend = Base + sum_j W f u
-@kernel function ol_coriolis!(tend, @Const(base), @Const(u), @Const(fEdge),
-                              @Const(nEdgesOnEdge), @Const(edgesOnEdge), @Const(weightsOnEdge),
-                              @Const(minLEB), @Const(maxLET), ::Val{N}, ::Val{ME}) where {N, ME}
+@kernel function ol_coriolis!(tend, base, u, fEdge,
+                              nEdgesOnEdge, edgesOnEdge, weightsOnEdge,
+                              minLEB, maxLET, ::Val{N}, ::Val{ME}) where {N, ME}
     e = @index(Global, Linear)
     @inbounds begin
         kmin = minLEB[e]; kmax = maxLET[e]
@@ -353,8 +353,8 @@ end
 end
 
 # SplitExplicitRK2Stepper::updateBaroclinicVelocityWithBarotropicForcing
-@kernel function ol_bcl_update!(uBclNext, btrForcing, @Const(uBclCur), @Const(iterTend),
-                                @Const(meanH), @Const(minLEB), @Const(maxLET), @Const(dt),
+@kernel function ol_bcl_update!(uBclNext, btrForcing, uBclCur, iterTend,
+                                meanH, minLEB, maxLET, dt,
                                 ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
@@ -386,7 +386,7 @@ end
 end
 
 # column sum of the flux thickness (computeBtrBaroclinicPseudoThicknessEdge)
-@kernel function ol_column_sum_edge!(out, @Const(fluxH), @Const(minLEB), @Const(maxLET),
+@kernel function ol_column_sum_edge!(out, fluxH, minLEB, maxLET,
                                      ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
@@ -404,11 +404,11 @@ end
 @inline ol_blend(G, old, new) = (1.0 - G) * old + G * new
 
 # btrVelocityPredictor (G = 0, pB unused) / btrVelocityCorrector (pressure blend G)
-@kernel function ol_btr_velocity!(uOut, @Const(uBase), @Const(uCor), @Const(pA), @Const(pB),
-                                  @Const(btrForcing), @Const(fEdge), @Const(nEdgesOnEdge),
-                                  @Const(edgesOnEdge), @Const(weightsOnEdge), @Const(cellsOnEdge),
-                                  @Const(dcEdge), @Const(dmsv), @Const(minLEB), @Const(maxLET),
-                                  @Const(dt), ::Val{G}, ::Val{NSub}, ::Val{ME}) where {G, NSub, ME}
+@kernel function ol_btr_velocity!(uOut, uBase, uCor, pA, pB,
+                                  btrForcing, fEdge, nEdgesOnEdge,
+                                  edgesOnEdge, weightsOnEdge, cellsOnEdge,
+                                  dcEdge, dmsv, minLEB, maxLET,
+                                  dt, ::Val{G}, ::Val{NSub}, ::Val{ME}) where {G, NSub, ME}
     e = @index(Global, Linear)
     @inbounds begin
         if maxLET[e] < minLEB[e]
@@ -437,11 +437,11 @@ end
 end
 
 # btrPressurePredictor (Pred = true) / btrPressureCorrector (Pred = false)
-@kernel function ol_btr_pressure!(pOut, @Const(pCur), @Const(pPre), @Const(pRef), @Const(uCur),
-                                  @Const(uNew), @Const(bclThick), @Const(nEdgesOnCell),
-                                  @Const(edgesOnCell), @Const(edgeSignOnCell), @Const(dvEdge),
-                                  @Const(areaCell), @Const(cellsOnEdge), @Const(minLEB),
-                                  @Const(maxLET), @Const(dt), ::Val{GU}, ::Val{GP},
+@kernel function ol_btr_pressure!(pOut, pCur, pPre, pRef, uCur,
+                                  uNew, bclThick, nEdgesOnCell,
+                                  edgesOnCell, edgeSignOnCell, dvEdge,
+                                  areaCell, cellsOnEdge, minLEB,
+                                  maxLET, dt, ::Val{GU}, ::Val{GP},
                                   ::Val{NSub}, ::Val{ME}, ::Val{Pred}) where {GU, GP, NSub, ME, Pred}
     c = @index(Global, Linear)
     @inbounds begin
@@ -474,9 +474,9 @@ end
 end
 
 # btrCorrectorAccumulate
-@kernel function ol_btr_accumulate!(uBtrNext, btrFlux, @Const(uCur), @Const(uCorr), @Const(pCur),
-                                    @Const(pCorr), @Const(pRef), @Const(bclThick),
-                                    @Const(cellsOnEdge), @Const(minLEB), @Const(maxLET))
+@kernel function ol_btr_accumulate!(uBtrNext, btrFlux, uCur, uCorr, pCur,
+                                    pCorr, pRef, bclThick,
+                                    cellsOnEdge, minLEB, maxLET)
     e = @index(Global, Linear)
     @inbounds begin
         uBtrNext[e] += uCorr[e]
@@ -503,9 +503,9 @@ end
 end
 
 # SplitExplicitRK2Stepper::computeTransportVelocity
-@kernel function ol_transport_velocity!(u, transAdd, @Const(uBtr), @Const(uBcl), @Const(btrFlux),
-                                        @Const(h), @Const(cellsOnEdge), @Const(minLEB),
-                                        @Const(maxLET), ::Val{N}) where {N}
+@kernel function ol_transport_velocity!(u, transAdd, uBtr, uBcl, btrFlux,
+                                        h, cellsOnEdge, minLEB,
+                                        maxLET, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         kmin = minLEB[e]; kmax = maxLET[e]
@@ -534,8 +534,8 @@ end
 end
 
 # SplitExplicitRK2Stepper::reconstructNormalVelocity
-@kernel function ol_reconstruct!(u, @Const(uBclNext), @Const(uBclCur), @Const(uBtr),
-                                 @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
+@kernel function ol_reconstruct!(u, uBclNext, uBclCur, uBtr,
+                                 minLEB, maxLET, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         kmin = minLEB[e]; kmax = maxLET[e]
@@ -549,8 +549,8 @@ end
 
 # initializeNextState: NormalBclVelCur = NormalVelCur - NormalBtrVelCur on
 # [MinLayerEdgeTop, MaxLayerEdgeBot]; NormalBclVelNext = NormalBclVelCur
-@kernel function ol_bcl_init!(uBclCur, uBclNext, @Const(u), @Const(uBtr), @Const(minLET),
-                              @Const(maxLEB), ::Val{N}) where {N}
+@kernel function ol_bcl_init!(uBclCur, uBclNext, u, uBtr, minLET,
+                              maxLEB, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         ktop = minLET[e]; kbot = maxLEB[e]
@@ -564,8 +564,8 @@ end
 end
 
 # SplitExplicitInit::computeVelocitySplit (barotropic part)
-@kernel function ol_velocity_split!(uBtr, @Const(u), @Const(h), @Const(cellsOnEdge),
-                                    @Const(minLEB), @Const(maxLET), ::Val{N}) where {N}
+@kernel function ol_velocity_split!(uBtr, u, h, cellsOnEdge,
+                                    minLEB, maxLET, ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
         kmin = minLEB[e]; kmax = maxLET[e]
@@ -588,8 +588,8 @@ end
 end
 
 # SplitExplicitInit::initializeBarotropicPressure
-@kernel function ol_btr_pressure_init!(btrPA, @Const(pInt), @Const(sfcP), @Const(botDepth),
-                                       @Const(maxLC))
+@kernel function ol_btr_pressure_init!(btrPA, pInt, sfcP, botDepth,
+                                       maxLC)
     c = @index(Global, Linear)
     @inbounds begin
         kmax = maxLC[c]
@@ -599,15 +599,15 @@ end
 end
 
 # finalizeTimeStepIterationState: reset the barotropic pressure anomaly
-@kernel function ol_btr_pressure_reset!(btrPA, @Const(totH), @Const(botDepth))
+@kernel function ol_btr_pressure_reset!(btrPA, totH, botDepth)
     c = @index(Global, Linear)
     @inbounds btrPA[c] = OL_RHOG * (totH[c] - botDepth[c])
 end
 
 # AuxiliaryState::computeTransportVelocity: full-column copy, then + add on the
 # active layers
-@kernel function ol_transport_aux!(transVel, @Const(u), @Const(add), @Const(minLEB),
-                                   @Const(maxLET), ::Val{N}, ::Val{Add}) where {N, Add}
+@kernel function ol_transport_aux!(transVel, u, add, minLEB,
+                                   maxLET, ::Val{N}, ::Val{Add}) where {N, Add}
     e = @index(Global, Linear)
     @inbounds begin
         kmin = minLEB[e]; kmax = maxLET[e]
@@ -623,11 +623,11 @@ end
 # VertAdv::computeVerticalPseudoVelocityImpl (the Total... velocity, which is
 # the one every Omega tendency uses): divergence of the layer flux, then the
 # bottom-up prefix sum of div + ALE term (target - h)/Dt.
-@kernel function ol_vert_pseudo_velocity!(wTot, @Const(vel), @Const(fluxH), @Const(h),
-                                          @Const(target), @Const(nEdgesOnCell),
-                                          @Const(edgesOnCell), @Const(edgeSignOnCell),
-                                          @Const(dvEdge), @Const(areaCell), @Const(maxLET),
-                                          @Const(minLC), @Const(maxLC), @Const(dt),
+@kernel function ol_vert_pseudo_velocity!(wTot, vel, fluxH, h,
+                                          target, nEdgesOnCell,
+                                          edgesOnCell, edgeSignOnCell,
+                                          dvEdge, areaCell, maxLET,
+                                          minLC, maxLC, dt,
                                           ::Val{P}, ::Val{N}, ::Val{ME}) where {P, N, ME}
     c = @index(Global, Linear)
     @inbounds begin
@@ -660,11 +660,11 @@ end
 
 # Tendencies::computePseudoThicknessTendenciesOnly: zero, flux divergence,
 # vertical advection
-@kernel function ol_thickness_tendency!(tend, @Const(fluxH), @Const(vel), @Const(wTr),
-                                        @Const(nEdgesOnCell), @Const(edgesOnCell),
-                                        @Const(edgeSignOnCell), @Const(dvEdge),
-                                        @Const(areaCell), @Const(minLEB), @Const(maxLET),
-                                        @Const(minLC), @Const(maxLC), ::Val{N}, ::Val{ME},
+@kernel function ol_thickness_tendency!(tend, fluxH, vel, wTr,
+                                        nEdgesOnCell, edgesOnCell,
+                                        edgeSignOnCell, dvEdge,
+                                        areaCell, minLEB, maxLET,
+                                        minLC, maxLC, ::Val{N}, ::Val{ME},
                                         ::Val{FluxDiv}, ::Val{VAdv}) where {N, ME, FluxDiv, VAdv}
     c = @index(Global, Linear)
     @inbounds begin
@@ -696,8 +696,8 @@ end
 end
 
 # VertAdv::computeVelocityVAdvTend
-@kernel function ol_velocity_vadv!(tend, @Const(u), @Const(fluxH), @Const(wMom),
-                                   @Const(cellsOnEdge), @Const(minLEB), @Const(maxLET),
+@kernel function ol_velocity_vadv!(tend, u, fluxH, wMom,
+                                   cellsOnEdge, minLEB, maxLET,
                                    ::Val{N}) where {N}
     e = @index(Global, Linear)
     @inbounds begin
@@ -720,8 +720,8 @@ end
 end
 
 # SfcStressForcingOnEdge
-@kernel function ol_sfc_stress!(tend, @Const(stress), @Const(meanH), @Const(minLEB),
-                                @Const(maxLET))
+@kernel function ol_sfc_stress!(tend, stress, meanH, minLEB,
+                                maxLET)
     e = @index(Global, Linear)
     @inbounds begin
         kmin = minLEB[e]
@@ -733,11 +733,11 @@ end
 end
 
 # PseudoThicknessAuxVars::computeVarsOnCells: ProvPseudoThickness
-@kernel function ol_prov_thickness!(provH, @Const(h), @Const(fluxH), @Const(vel),
-                                    @Const(nEdgesOnCell), @Const(edgesOnCell),
-                                    @Const(edgeSignOnCell), @Const(dvEdge), @Const(areaCell),
-                                    @Const(minLEB), @Const(maxLET), @Const(minLC),
-                                    @Const(maxLC), @Const(dt), ::Val{N}, ::Val{ME}) where {N, ME}
+@kernel function ol_prov_thickness!(provH, h, fluxH, vel,
+                                    nEdgesOnCell, edgesOnCell,
+                                    edgeSignOnCell, dvEdge, areaCell,
+                                    minLEB, maxLET, minLC,
+                                    maxLC, dt, ::Val{N}, ::Val{ME}) where {N, ME}
     c = @index(Global, Linear)
     @inbounds begin
         dtInvA = dt[1] / areaCell[c]
@@ -762,14 +762,14 @@ end
 
 # thickness flux on edges for the (Milestone 2) horizontal tracer advection:
 # FluxPseudoThickEdge * NormalTransportVelocity
-@kernel function ol_edge_flux!(F, @Const(fluxH), @Const(vel))
+@kernel function ol_edge_flux!(F, fluxH, vel)
     i = @index(Global, Linear)
     @inbounds F[i] = fluxH[i] * vel[i]
 end
 
 # Tend:ProvTracers (tracers after horizontal advection alone)
-@kernel function ol_prov_tracers!(prov, @Const(tr), @Const(h), @Const(tend), @Const(provH),
-                                  @Const(dt), @Const(minLC), @Const(maxLC),
+@kernel function ol_prov_tracers!(prov, tr, h, tend, provH,
+                                  dt, minLC, maxLC,
                                   ::Val{NT}, ::Val{N}) where {NT, N}
     c = @index(Global, Linear)
     @inbounds begin
@@ -783,7 +783,7 @@ end
 end
 
 # SurfaceTracerRestoringOnCell
-@kernel function ol_restoring!(tend, @Const(tr), @Const(climo), @Const(piston), @Const(minLC),
+@kernel function ol_restoring!(tend, tr, climo, piston, minLC,
                                ::Val{IDX}) where {IDX}
     c = @index(Global, Linear)
     @inbounds begin
@@ -795,8 +795,8 @@ end
 end
 
 # TimeStepper::updateThicknessByTend
-@kernel function ol_update_thickness!(hOut, @Const(hIn), @Const(tend), @Const(dt),
-                                      @Const(minLC), @Const(maxLC), ::Val{F}, ::Val{N}) where {F, N}
+@kernel function ol_update_thickness!(hOut, hIn, tend, dt,
+                                      minLC, maxLC, ::Val{F}, ::Val{N}) where {F, N}
     c = @index(Global, Linear)
     @inbounds begin
         coeff = F * dt[1]
@@ -810,8 +810,8 @@ end
 
 # TimeStepper::updateTracersByTend (Final = true) and
 # SplitExplicitRK2Stepper::updateTracersToMidpoint (Final = false)
-@kernel function ol_update_tracers!(trOut, @Const(trIn), @Const(hCur), @Const(hNew), @Const(tend),
-                                    @Const(hTend), @Const(dt), @Const(minLC), @Const(maxLC),
+@kernel function ol_update_tracers!(trOut, trIn, hCur, hNew, tend,
+                                    hTend, dt, minLC, maxLC,
                                     ::Val{Final}, ::Val{NT}, ::Val{N}) where {Final, NT, N}
     c = @index(Global, Linear)
     @inbounds begin
@@ -832,7 +832,7 @@ end
     end
 end
 
-@kernel function ol_zero_tracer_tend!(tend, @Const(minLC), @Const(maxLC), ::Val{NT}, ::Val{N}) where {NT, N}
+@kernel function ol_zero_tracer_tend!(tend, minLC, maxLC, ::Val{NT}, ::Val{N}) where {NT, N}
     c = @index(Global, Linear)
     @inbounds for k in 1:N, l in 1:NT
         if k >= minLC[c] && k <= maxLC[c]

@@ -36,9 +36,9 @@ function forcing_tendency!(Tend::TendencyVars,
 end
 
 @kernel function manufactured_velocity_kernel!(tendency,
-                                               @Const(xEdge), @Const(yEdge),
-                                               @Const(fEdge), @Const(angleEdge),
-                                               @Const(p), @Const(stageTime),
+                                               xEdge, yEdge,
+                                               fEdge, angleEdge,
+                                               p, stageTime,
                                                arrayLength)
     iEdge, k = @index(Global, NTuple)
     if iEdge < arrayLength + 1

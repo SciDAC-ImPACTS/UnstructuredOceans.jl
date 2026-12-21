@@ -12,8 +12,8 @@
 # difference as Omega does (work + (rBot - rTop)). Interfaces outside
 # [KMin + 1, KMax] carry no flux.
 
-@kernel function olv_vert_flux!(flx, lo, @Const(tr), @Const(h), @Const(w), @Const(coef3rd),
-                                @Const(minLC), @Const(maxLC), ::Val{NT}, ::Val{NV}, ::Val{O},
+@kernel function olv_vert_flux!(flx, lo, tr, h, w, coef3rd,
+                                minLC, maxLC, ::Val{NT}, ::Val{NV}, ::Val{O},
                                 ::Val{FCT}) where {NT, NV, O, FCT}
     c = @index(Global, Linear)
     @inbounds begin
@@ -60,7 +60,7 @@
     end
 end
 
-@kernel function olv_vert_std_tend!(tend, @Const(flx), @Const(minLC), @Const(maxLC),
+@kernel function olv_vert_std_tend!(tend, flx, minLC, maxLC,
                                     ::Val{NT}, ::Val{NV}) where {NT, NV}
     c = @index(Global, Linear)
     @inbounds for k in 1:NV, l in 1:NT
@@ -70,9 +70,9 @@ end
     end
 end
 
-@kernel function olv_vert_fct_tend!(tend, flxIn, flxOut, work, @Const(tr), @Const(hProv),
-                                    @Const(w), @Const(flx), @Const(lo), @Const(dt),
-                                    @Const(minLC), @Const(maxLC), ::Val{NT},
+@kernel function olv_vert_fct_tend!(tend, flxIn, flxOut, work, tr, hProv,
+                                    w, flx, lo, dt,
+                                    minLC, maxLC, ::Val{NT},
                                     ::Val{NV}) where {NT, NV}
     c = @index(Global, Linear)
     @inbounds begin

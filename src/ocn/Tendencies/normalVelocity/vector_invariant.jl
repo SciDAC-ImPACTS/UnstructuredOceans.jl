@@ -136,12 +136,12 @@ end
 # uniform flow U, the edge-normal components u_e = U cos α_e have mean square ½U²,
 # so K = ½|U|² (MPAS-Ocean and Omega KineticAuxVars use the same ¼ coefficient).
 @kernel function kinetic_energy_cell!(kineticEnergyCell,
-                                      @Const(normalVelocity),
-                                      @Const(nEdgesOnCell),
-                                      @Const(edgesOnCell),
-                                      @Const(dcEdge),
-                                      @Const(dvEdge),
-                                      @Const(areaCell),
+                                      normalVelocity,
+                                      nEdgesOnCell,
+                                      edgesOnCell,
+                                      dcEdge,
+                                      dvEdge,
+                                      areaCell,
                                       arrayLength)
     iCell, k = @index(Global, NTuple)
     if iCell < arrayLength + 1
@@ -160,10 +160,10 @@ end
 # Layer thickness interpolated to vertices via kite areas:
 # h_v = (1/A_v) Σ_{i} kiteArea_{i,v} · h_{cell(i,v)}. Missing (0) cells skipped.
 @kernel function layer_thickness_vertex!(layerThicknessVertex,
-                                         @Const(layerThickness),
-                                         @Const(cellsOnVertex),
-                                         @Const(kiteAreasOnVertex),
-                                         @Const(areaTriangle),
+                                         layerThickness,
+                                         cellsOnVertex,
+                                         kiteAreasOnVertex,
+                                         areaTriangle,
                                          vertexDegree,
                                          arrayLength)
     iVertex, k = @index(Global, NTuple)
@@ -183,9 +183,9 @@ end
 # Potential vorticity at vertices: q_v = (f_v + ζ_v) / h_v. Guard the boundary
 # case h_v == 0 (a vertex with no active surrounding cells) → q = 0.
 @kernel function potential_vorticity_vertex!(potentialVorticityVertex,
-                                             @Const(relativeVorticity),
-                                             @Const(layerThicknessVertex),
-                                             @Const(fᵛ),
+                                             relativeVorticity,
+                                             layerThicknessVertex,
+                                             fᵛ,
                                              arrayLength,
                                              ::Val{withF}) where {withF}
     iVertex, k = @index(Global, NTuple)
@@ -208,14 +208,14 @@ end
 # and Omega, where PotentialVortHAdvOnEdge covers only layers active on both sides
 # of the edge (an empty range on walls) and multiplies by EdgeMask (0 on walls).
 @kernel function pv_flux_tendency_kernel!(tendency,
-                                          @Const(thicknessFlux),
-                                          @Const(potentialVorticityVertex),
-                                          @Const(nEdgesOnEdge),
-                                          @Const(edgesOnEdge),
-                                          @Const(weightsOnEdge),
-                                          @Const(verticesOnEdge),
-                                          @Const(boundaryEdge),
-                                          @Const(maxLevelEdgeTop))
+                                          thicknessFlux,
+                                          potentialVorticityVertex,
+                                          nEdgesOnEdge,
+                                          edgesOnEdge,
+                                          weightsOnEdge,
+                                          verticesOnEdge,
+                                          boundaryEdge,
+                                          maxLevelEdgeTop)
     iEdge = @index(Global, Linear)
 
     @inbounds nLevels = boundaryEdge[iEdge] == 1 ? 0 : maxLevelEdgeTop[iEdge]
@@ -244,11 +244,11 @@ end
 # Kinetic-energy gradient: tend[e] -= (K_{c2} - K_{c1}) / dc_e. Same structure as
 # the SSH pressure gradient; boundary edges skipped.
 @kernel function kinetic_energy_gradient_kernel!(tendency,
-                                                 @Const(kineticEnergyCell),
-                                                 @Const(cellsOnEdge),
-                                                 @Const(dcEdge),
-                                                 @Const(boundaryEdge),
-                                                 @Const(maxLevelEdgeTop))
+                                                 kineticEnergyCell,
+                                                 cellsOnEdge,
+                                                 dcEdge,
+                                                 boundaryEdge,
+                                                 maxLevelEdgeTop)
     iEdge = @index(Global, Linear)
     if boundaryEdge[iEdge] != 1
         @inbounds jCell1 = cellsOnEdge[1, iEdge]

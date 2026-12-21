@@ -57,15 +57,15 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
 end
 
 @kernel function horizontal_momentum_mixing_del2(tendency,
-                                                  @Const(div),
-                                                  @Const(relVort),
-                                                  @Const(cellsOnEdge),
-                                                  @Const(verticesOnEdge),
-                                                  @Const(dcEdge),
-                                                  @Const(dvEdge),
+                                                  div,
+                                                  relVort,
+                                                  cellsOnEdge,
+                                                  verticesOnEdge,
+                                                  dcEdge,
+                                                  dvEdge,
                                                   viscDel2,
-                                                  @Const(boundaryEdge),
-                                                  @Const(maxLevelEdgeTop),
+                                                  boundaryEdge,
+                                                  maxLevelEdgeTop,
                                                   ::Val{nVertLevels}) where {nVertLevels}
 
     iEdge = @index(Global, Linear)
@@ -138,10 +138,10 @@ function horizontal_momentum_mixing_tendency!(Tend::TendencyVars,
     return nothing
 end
 
-@kernel function velocity_del2_edge_kernel!(del2Edge, @Const(div), @Const(relVort),
-                                            @Const(cellsOnEdge), @Const(verticesOnEdge),
-                                            @Const(dcEdge), @Const(dvEdge),
-                                            @Const(boundaryEdge), arrayLength)
+@kernel function velocity_del2_edge_kernel!(del2Edge, div, relVort,
+                                            cellsOnEdge, verticesOnEdge,
+                                            dcEdge, dvEdge,
+                                            boundaryEdge, arrayLength)
     iEdge, k = @index(Global, NTuple)
     if iEdge < arrayLength + 1
         @inbounds begin
@@ -160,10 +160,10 @@ end
     end
 end
 
-@kernel function del4_tendency_kernel!(tendency, @Const(del2Div), @Const(del2Vort),
-                                       @Const(cellsOnEdge), @Const(verticesOnEdge),
-                                       @Const(dcEdge), @Const(dvEdge), @Const(del4),
-                                       @Const(boundaryEdge), arrayLength)
+@kernel function del4_tendency_kernel!(tendency, del2Div, del2Vort,
+                                       cellsOnEdge, verticesOnEdge,
+                                       dcEdge, dvEdge, del4,
+                                       boundaryEdge, arrayLength)
     iEdge, k = @index(Global, NTuple)
     if iEdge < arrayLength + 1
         if boundaryEdge[iEdge] != 1

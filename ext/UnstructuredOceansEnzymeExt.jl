@@ -23,8 +23,8 @@ Enzyme.EnzymeRules.inactive_type(::Type{<:KA.Kernel}) = true
 #   1. EnzymeRuntimeActivityError: Enzyme sees a Const mutable struct's CuArray
 #      heap pointer stored to the callee's stack (!enzymejl_byref_MUT_REF).
 #   2. GPU segfault at synchronize: runtime activity analysis incorrectly activates
-#      mesh CuArrays that are annotated @Const in GPU kernels; reverse kernels then
-#      try to write gradients to read-only GPU memory.
+#      mesh CuArrays (read-only in the kernels); reverse kernels then try to write
+#      gradients to them.
 Enzyme.EnzymeRules.inactive_type(::Type{<:MPASMesh.Mesh})         = true
 Enzyme.EnzymeRules.inactive_type(::Type{<:MPASMesh.HorzMesh})     = true
 Enzyme.EnzymeRules.inactive_type(::Type{<:MPASMesh.VerticalMesh}) = true
@@ -42,5 +42,32 @@ Enzyme.EnzymeRules.inactive_type(::Type{<:MPASMesh.ForcingVars})  = true
 Enzyme.EnzymeRules.inactive_type(::Type{<:Clock})         = true
 Enzyme.EnzymeRules.inactive_type(::Type{<:OneTimeAlarm})  = true
 Enzyme.EnzymeRules.inactive_type(::Type{<:PeriodicAlarm}) = true
+
+# ---------------------------------------------------------------------------
+# Why no kernel argument is declared `@Const` (do not add it back)
+# ---------------------------------------------------------------------------
+# On CUDA, KernelAbstractions turns an `@Const(x)` argument into
+# `Base.Experimental.Const` (ldg / `!invariant.load`). In reverse mode the
+# KernelAbstractions Enzyme rule for GPU kernels (KA 0.9.48, Enzyme 0.13) does not
+# store the values a kernel read from an `@Const` argument in the tape: the reverse
+# kernel loads them again from device memory. If a later kernel launch overwrote
+# the array in the meantime, the reverse kernel gets the new values and the
+# gradient is wrong, with no error. The CPU backend is not affected (`@Const` is a
+# no-op there). The model reuses scratch arrays all through a step (barotropic
+# subcycle buffers, KPP and vertical-mixing work arrays, RK stages), so with
+# `@Const` the GPU adjoints of the multilayer model were 1e-7 to 2x off while the
+# CPU adjoints matched finite differences. Minimal reproducer (CUDA, reverse mode):
+#
+#     @kernel square!(y, @Const(x))     -> y[i] = x[i]^2
+#     @kernel overwrite!(x, @Const(z))  -> x[i] = z[i]
+#     f!(y, x, z) = (square!(...)(y, x); overwrite!(...)(x, z))
+#     autodiff(Reverse, f!, Const, Duplicated(y, 1), Duplicated(x, 0), Duplicated(z, 0))
+#
+# gives dx = 2z on CUDA instead of 2x (CPU correct); without `@Const` both are
+# correct. So no kernel in this package uses `@Const`. Without it the tape holds
+# every value a kernel read and is larger: the GPU in-kernel malloc heap must be
+# sized (`set_ad_device_heap!`, `ensure_ad_device_heap!`), otherwise the
+# augmented-forward kernels fault with an illegal address. Removing `@Const` did not
+# slow down the forward model on an A100.
 
 end # module UnstructuredOceansEnzymeExt
