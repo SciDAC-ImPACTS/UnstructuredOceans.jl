@@ -31,6 +31,7 @@ makedocs(;
         "Reference" => [
             "API" => "reference/api.md",
         ],
+        "Validation against Omega" => "validation.md",
     ],
     # Verify every *exported* symbol is documented (internal helpers are exempt).
     checkdocs = :exports,
