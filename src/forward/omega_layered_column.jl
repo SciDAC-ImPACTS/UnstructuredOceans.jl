@@ -194,6 +194,11 @@ function layered_column_arrays(Config, Mesh, o, params, nTracers, backend)
                                      IceFracThreshLangmuir=kp.IceFracThreshLangmuir,
                                      IceFracThreshMinOSBL=kp.IceFracThreshMinOSBL,
                                      MinOSBLUnderSeaIce=kp.MinOSBLUnderSeaIce)))
+    if KA.isgpu(backend)
+        # per-edge OSBL shear terms (OmegaKPP.osbl_edge_term_kernel!: GPU adjoint compile time)
+        ME = size(HM.PrimaryCells.edgesOnCell, 1)
+        kpp = merge(kpp, (edgeTerms=z(2ME, N, nC),))
+    end
     return merge(col, (kpp=kpp,))
 end
 

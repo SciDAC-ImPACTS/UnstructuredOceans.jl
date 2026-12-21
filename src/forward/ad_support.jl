@@ -149,22 +149,22 @@ Add the value of `loss` on the current state of `model` to `acc[1]` (a
 """
 function ocn_loss!(acc, ::SshSquared, model)
     x = model.Prog.ssh[end]
-    sum_array(KernelAbstractions.get_backend(x), 1)(acc, x, length(x), ndrange=1)
+    ka_launch!(sum_array(KernelAbstractions.get_backend(x), 1), acc, x, length(x), ndrange=1)
     return nothing
 end
 
 function ocn_loss!(acc, loss::WeightedSum{F}, model) where {F}
     x = _loss_field(model, Val(F))
     length(loss.w) == length(x) || throw(DimensionMismatch("WeightedSum weights"))
-    loss_wsum!(KernelAbstractions.get_backend(x), 1)(acc, x, loss.w, length(x), ndrange=1)
+    ka_launch!(loss_wsum!(KernelAbstractions.get_backend(x), 1), acc, x, loss.w, length(x), ndrange=1)
     return nothing
 end
 
 function ocn_loss!(acc, loss::Misfit{F}, model) where {F}
     x = _loss_field(model, Val(F))
     length(loss.w) == length(x) == length(loss.ref) || throw(DimensionMismatch("Misfit arrays"))
-    loss_misfit!(KernelAbstractions.get_backend(x), 1)(acc, x, loss.ref, loss.w, length(x),
-                                                      ndrange=1)
+    ka_launch!(loss_misfit!(KernelAbstractions.get_backend(x), 1), acc, x, loss.ref, loss.w, length(x),
+               ndrange=1)
     return nothing
 end
 
@@ -173,9 +173,8 @@ function ocn_loss!(acc, loss::RegionTracerContent{L}, model) where {L}
     VM = model.Mesh.VertMesh
     N, nC = size(h)
     1 <= L <= size(tr, 1) || throw(ArgumentError("RegionTracerContent: no tracer $L"))
-    loss_tracer_content!(KernelAbstractions.get_backend(h), 1)(acc, tr, h, loss.mask,
-                                                              VM.minLevelCell, VM.maxLevelCell,
-                                                              Val(L), nC, N, ndrange=1)
+    ka_launch!(loss_tracer_content!(KernelAbstractions.get_backend(h), 1), acc, tr, h, loss.mask,
+               VM.minLevelCell, VM.maxLevelCell, Val(L), nC, N, ndrange=1)
     return nothing
 end
 

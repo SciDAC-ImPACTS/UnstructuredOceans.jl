@@ -185,17 +185,17 @@ function advance_time_levels!(Prog::PrognosticVars; nthreads=DEFAULT_NTHREADS)
         if ndim == 3
             # tracers (nTracers, nVertLevels, nCells): linear copy; empty if no tracers
             n = length(field[1])
-            n > 0 && kernel2d!(field[1], field[2], n, ndrange=n)
+            n > 0 && ka_launch!(kernel2d!, field[1], field[2], n, ndrange=n)
         elseif ndim == 1
             #field[:,end-1] .= field[:,end]
             #@show size(field), size(field)[1]
-            kernel2d!(field[1], field[2], size(field[1])[1], ndrange=size(field[1])[1])
+            ka_launch!(kernel2d!, field[1], field[2], size(field[1])[1], ndrange=size(field[1])[1])
         else
             #field[:,:,end-1] .= field[:,:,end]
             # 2-D launch over (ncols, nVertLevels) so every level is advanced.
             nlevels = size(field[1])[1]
             ncols   = size(field[1])[2]
-            kernel3d!(field[1], field[2], ncols, ndrange=(ncols, nlevels))
+            ka_launch!(kernel3d!, field[1], field[2], ncols, ndrange=(ncols, nlevels))
         end
 
         setproperty!(Prog, field_name, field)
@@ -431,12 +431,12 @@ end
 # time-dependent forcing reads it on-device; these helpers are no-ops without it.
 set_stage_time!(::Nothing, simTime, dt, ::Val, backend) = nothing
 function set_stage_time!(stageTime, simTime, dt, ::Val{C}, backend) where {C}
-    stage_time_kernel!(backend, 1)(stageTime, simTime, dt, Val(C), ndrange=1)
+    ka_launch!(stage_time_kernel!(backend, 1), stageTime, simTime, dt, Val(C), ndrange=1)
     return nothing
 end
 advance_sim_time!(::Nothing, dt, backend) = nothing
 function advance_sim_time!(simTime, dt, backend)
-    stage_time_kernel!(backend, 1)(simTime, simTime, dt, Val(1.0), ndrange=1)
+    ka_launch!(stage_time_kernel!(backend, 1), simTime, simTime, dt, Val(1.0), ndrange=1)
     return nothing
 end
 @kernel function stage_time_kernel!(out, t, dt, ::Val{C}) where {C}
