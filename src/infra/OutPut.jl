@@ -703,13 +703,17 @@ end
     extra_histories(Setup) -> Vector{ExtraHistory}
 
 The extra history streams of an Omega configuration (`omega_extra_outputs`),
-with their alarms started from the clock start.
+with their alarms started from the clock start, and the GlobalStats analysis
+output (`global_stats_writer`).
 """
 function extra_histories(Setup::ModelSetup)
     st = Setup.config.streams
-    config_has(st, "extra_outputs") || return ExtraHistory[]
+    out = Any[]
+    # Omega's GlobalStats analysis group (infra/GlobalStats.jl) is written the same way
+    gs = global_stats_writer(Setup)
+    gs === nothing || push!(out, gs)
+    config_has(st, "extra_outputs") || return out
     clock = Setup.timeManager
-    out = ExtraHistory[]
     for d in config_get(st, "extra_outputs")
         win = haskey(d, "start_time") ?
               (datetime_from_string(d["start_time"]), datetime_from_string(d["end_time"])) : nothing

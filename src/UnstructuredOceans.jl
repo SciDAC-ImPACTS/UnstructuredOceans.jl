@@ -61,6 +61,7 @@ module UnstructuredOceans
     include("infra/OutPut.jl")
     # Omega-compatible restart read/write (Milestone 5)
     include("infra/Restart.jl")
+    include("infra/GlobalStats.jl")
 
     include("ocn/Tendencies/TendencyVars.jl")
     include("ocn/Tendencies/normalVelocity/normalVelocity.jl")
